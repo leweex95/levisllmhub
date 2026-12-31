@@ -16,6 +16,7 @@ import { conversationIdFrom, createHandle, attachHandle, assertIdentity, snapsho
 import { prepareRequest, transition, inspectTurns, turnBaseline, historyEvidence, historyBaseline, anchoredSnapshot, classifyProblem, recordOutage, retryDelay, duration, applyObservation, observeState, digest, renderedPromptDigest, submissionObserved, requestHydrated, baselineEnd, matchesObservedPrompt } from './lib/request-lifecycle.js';
 import { accountIdentity, restrictionFor, recordRestriction } from './lib/account-restrictions.js';
 import { managedPage, closeOtherPages, requiresConversationNavigation, recoverSuspendedNavigation } from './lib/managed-page.js';
+import { cleanupBrowser } from './lib/browser-cleanup.js';
 
 // The persistent interface emits its own content-free diagnostics.
 globalLogger.log = () => {};
@@ -165,7 +166,7 @@ function migrate(req) {
 async function main() {
   const [command, ...args] = process.argv.slice(2);
   const options = Object.fromEntries(args.reduce((acc, arg, i) => { if (arg.startsWith('--')) acc.push([arg.slice(2), args[i + 1]]); return acc; }, []));
-  let operationLock, targetLock, accountLock, browserLock, browser;
+  let operationLock, targetLock, accountLock, browserLock, browser, owned = false;
   try {
     if (command === 'restriction-clear') {
       if (!Object.hasOwn(options, 'confirm-provider-available')) throw new Error('Provider availability confirmation required');
@@ -174,7 +175,7 @@ async function main() {
       accountLock = await takeLock(registryPath + '.account.' + key + '.lock');
       browserLock = await takeLock(sessionsPath + '.' + (session.debugPort || 9222) + '.lock');
       try {
-        ({ browser } = await connected(session));
+        ({ browser, owned = false } = await connected(session));
         await verifyProfile(browser, session);
         const page = await managedPage(browser);
         await page.goto('https://chatgpt.com/', { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -187,7 +188,7 @@ async function main() {
           return { cleared: true };
         });
       } finally {
-        if (browser) { await browser.disconnect().catch(() => {}); browser = null; }
+        await cleanupBrowser(browser, owned); browser = null; owned = false;
         browserLock.releaseIfSafe(); browserLock = null;
       }
     }
@@ -275,7 +276,7 @@ async function main() {
       accountLock = await takeLock(registryPath + '.account.' + accountIdentity(session) + '.lock');
       browserLock = await takeLock(lockPath);
       try {
-        ({ browser } = await connected(session));
+        ({ browser, owned = false } = await connected(session));
         await verifyProfile(browser, session);
         const addressed = { ...item, conversationId: candidate };
         const page = await openVerifiedPage(browser, addressed, false);
@@ -291,7 +292,7 @@ async function main() {
         await save();
         return result(handle, options['request-id'], item, 'submitted');
       } finally {
-        if (browser) { await browser.disconnect().catch(() => {}); browser = null; }
+        await cleanupBrowser(browser, owned); browser = null; owned = false;
         browserLock.releaseIfSafe(); browserLock = null;
         accountLock.releaseIfSafe(); accountLock = null;
       }
@@ -310,7 +311,7 @@ async function main() {
       accountLock = await takeLock(registryPath + '.account.' + accountIdentity(session) + '.lock');
       browserLock = await takeLock(sessionsPath + '.' + (session.debugPort || 9222) + '.lock');
       try {
-        ({ browser } = await runBrowserOperation('browser_connection', () => connected(session)));
+        ({ browser, owned = false } = await runBrowserOperation('browser_connection', () => connected(session)));
         await runBrowserOperation('profile_verification', () => verifyProfile(browser, session));
         // A suspended tab can retain its URL while its renderer is unusable.
         const page = await recoverSuspendedNavigation(force =>
@@ -336,7 +337,7 @@ async function main() {
         const diagnostic = safeOperationDiagnostic(error);
         throw Object.assign(fail('service_unavailable', 'browser_verification_interrupted'), diagnostic);
       } finally {
-        if (browser) { await browser.disconnect().catch(() => {}); browser = null; }
+        await cleanupBrowser(browser, owned); browser = null; owned = false;
         browserLock.releaseIfSafe(); browserLock = null;
         accountLock.releaseIfSafe(); accountLock = null;
       }
@@ -402,7 +403,7 @@ async function main() {
           return reconcileRegisteredPersistentLock(lockPath, [...owners, ...registeredBrowserOwners(sessionsPath)]);
         }));
         phase = 'connect';
-        ({ browser } = await runBrowserOperation('browser_connection', () => connected(session)));
+        ({ browser, owned = false } = await runBrowserOperation('browser_connection', () => connected(session)));
         phase = 'profile';
         await runBrowserOperation('profile_verification', () => verifyProfile(browser, session));
         phase = 'open';
@@ -554,8 +555,12 @@ async function main() {
           return result(handle, id, item, state, { ...safe, reason: error.state ? error.message : phase + '_interrupted',
             ...(temporaryConversation ? { permanent: false } : {}), retryAfterMs: retryDelay(item.breaker, Date.now()) });
       } finally {
-        if (browser) { try { await browser.disconnect(); } catch {} browser = null; }
-        if (browserLock) { browserLock.releaseIfSafe(); browserLock = null; }
+        const cleaned = await cleanupBrowser(browser, owned); browser = null; owned = false;
+        if (browserLock) {
+          if (cleaned) browserLock.releaseAfterCleanup();
+          else browserLock.releaseIfSafe();
+          browserLock = null;
+        }
         if (accountLock) { accountLock.releaseIfSafe(); accountLock = null; }
       }
       await sleep(Math.min(2000, retryDelay(item.breaker, Date.now())));
