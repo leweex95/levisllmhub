@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { acquireAttemptLock } from './lib/attempt-lock.js';
+import { cleanupBrowser } from './lib/browser-cleanup.js';
 import { classifyBrowserFailure } from './lib/errors.js';
 import { selectChatGPTModel, validateModelSelection } from './lib/model-selection.js';
 import { readConversationScope, writeConversationScope, prepareFreshChat, prepareScopedChat, verifyScopedResponse } from './lib/conversation-scope.js';
@@ -345,7 +346,7 @@ function parseArgs() {
 
   const { connectToExistingChrome, launchControlledChromium, ensureLoggedIn, sendPrompt, deleteConversation } = await import('./lib/index.js');
 
-  let browser, page, browserLaunched = false, disposableStarted = false, deletionAttempted = false;
+  let browser, page, closeOwned = false, browserLaunched = false, disposableStarted = false, deletionAttempted = false;
   const priorConversationIds = new Set();
   let stage = 'session';
   let attemptLock;
@@ -396,7 +397,7 @@ function parseArgs() {
       } else if (!raw) {
         console.log(`Chrome session ${targetSession} not running, launching...`);
       }
-      ({ browser, page } = await launchControlledChromium({ userDataDir, debugPort, headless: false }));
+      ({ browser, page, owned: closeOwned } = await launchControlledChromium({ userDataDir, debugPort, headless: false }));
       browserLaunched = true;
     }
 
@@ -457,6 +458,7 @@ function parseArgs() {
           // Ignore disconnect errors during cleanup
         }
       }
+      else if (closeOwned) await cleanupBrowser(browser, closeOwned);
       process.exit(3);
     }
 
@@ -479,6 +481,7 @@ function parseArgs() {
       attemptLock.mark('finished');
       console.log(JSON.stringify({ event: 'chat_deleted', conversationId: deleteConversationId, response: '' }));
       if (closeBrowser) await browser.close();
+      else if (closeOwned) await cleanupBrowser(browser, closeOwned);
       process.exit(0);
     }
     if (deleteChat) {
@@ -605,6 +608,8 @@ function parseArgs() {
 
     if (closeBrowser) {
       await browser.close();
+    } else if (closeOwned) {
+      await cleanupBrowser(browser, closeOwned);
     } else {
       if (!raw) {
         console.log(JSON.stringify({ event: 'session_kept_open', message: 'Browser session remains open for future use', timestamp: new Date().toISOString() }));
@@ -648,6 +653,7 @@ function parseArgs() {
         // Ignore disconnect errors during cleanup
       }
     }
+    else if (closeOwned) await cleanupBrowser(browser, closeOwned);
     process.exit(1);
   }
 })();
