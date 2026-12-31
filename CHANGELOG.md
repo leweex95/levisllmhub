@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.5.0 - 2026-12-31
+
+- Route new ChatGPT requests to available configured sessions when the preferred session is locked.
+- Recover eligible abandoned session locks after one hour of inactivity, preserving uncertain request evidence without replay.
+- Clean up owned browsers and support explicit historical lock recovery with unknown run IDs.
+- Preserve session affinity for existing conversations. Empty or unverifiable legacy locks still require explicit recovery.
+
 ## 3.4.5 - 2026-12-23
 
 - Add DeepSeek cache-read, cache-miss and output token breakdowns with per-category tariff estimates.
