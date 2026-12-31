@@ -3,7 +3,7 @@ import { argv } from 'process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { acquireAttemptLock } from './lib/attempt-lock.js';
+import { acquireSessionLock } from './lib/session-routing.js';
 import { cleanupBrowser } from './lib/browser-cleanup.js';
 import { classifyBrowserFailure } from './lib/errors.js';
 import { selectChatGPTModel, validateModelSelection } from './lib/model-selection.js';
@@ -360,23 +360,19 @@ function parseArgs() {
     if (scope && sessionIndex !== null && sessionIndex !== scope.sessionIndex) {
       throw new Error('Scoped conversation session mismatch');
     }
-    const targetSession = resolveSessionIndex(sessionsData, scope?.sessionIndex ?? sessionIndex);
-    if (targetSession === null) {
-      console.error('No sessions found. Create one with: node src/textgenhub/chatgpt/init_session.js');
-      process.exit(1);
+    const preferredSession = resolveSessionIndex(sessionsData, scope?.sessionIndex ?? sessionIndex);
+    if (preferredSession === null || !getSessionByIndex(sessionsData, preferredSession)) {
+      throw new Error('Configured ChatGPT session not found');
     }
-
-    const selectedSession = getSessionByIndex(sessionsData, targetSession);
-    if (!selectedSession) {
-      console.error(`Session index ${targetSession} not found. Run: poetry run textgenhub sessions list`);
-      process.exit(1);
-    }
-
+    // Never move a bound conversation or a close/delete operation to another account.
+    const { session: selectedSession, lock, rerouted } = await acquireSessionLock(
+      sessionsData.sessions, preferredSession, getSessionsFilePath(),
+      { allowFallback: Boolean(prompt && !scopeFile && !deleteConversationId && !closeBrowser) }
+    );
+    const targetSession = selectedSession.index;
     const debugPort = selectedSession.debugPort || 9222;
-    // Serialize all CLI operations against the same browser, including non-deleting requests.
-    // ponytail: fail closed on contention; a killed process may leave a stale lock.
-    const lockPath = getSessionsFilePath() + '.' + debugPort + '.lock';
-    attemptLock = acquireAttemptLock(lockPath);
+    attemptLock = lock;
+    if (rerouted && !raw) console.log(JSON.stringify({ event: 'session_rerouted', sessionIndex: targetSession }));
     process.on('exit', () => attemptLock.releaseIfSafe());
     const browserURL = `http://127.0.0.1:${debugPort}`;
     const userDataDir = selectedSession.userDataDir || getDefaultUserDataDir();
@@ -499,7 +495,7 @@ function parseArgs() {
 
     // Restore last conversation if present AND we didn't just launch the browser.
     // If we just launched the browser, we want a fresh start (new chat).
-    if (!scopeFile && !deleteChat && !browserLaunched && selectedSession.lastConversationUrl && typeof selectedSession.lastConversationUrl === 'string') {
+    if (!rerouted && !scopeFile && !deleteChat && !browserLaunched && selectedSession.lastConversationUrl && typeof selectedSession.lastConversationUrl === 'string') {
       stage = 'fresh_chat';
       const expectedId = extractConversationFromUrl(selectedSession.lastConversationUrl);
       if (!expectedId) throw new Error('Saved ChatGPT conversation URL is invalid');
