@@ -25,6 +25,16 @@ describe('Durable browser invocation lock', function () {
    assert.equal(lock.releaseIfSafe(),false);assert.equal(fs.existsSync(p),true);assert.throws(()=>acquireAttemptLock(p),/busy/);
   }
  });
+ it('archives uncertainty before releasing a locally cleaned persistent browser lock',function(){
+  const p=makePath(),lock=acquireAttemptLock(p);
+  lock.mark('submission_uncertain');
+  assert.equal(lock.releaseAfterCleanup(),true);
+  assert.equal(fs.existsSync(p),false);
+  const archive=JSON.parse(fs.readFileSync(p+'.cleanup.'+lock.owner+'.json','utf8'));
+  assert.equal(archive.disposition,'local_cleanup_remote_uncertain');
+  assert.equal(archive.replay_permitted,false);
+  assert.equal(archive.journal.at(-1).phase,'submission_uncertain');
+ });
  it('releases pre-submission ownership but blocks legacy locks',function(){
   const p=makePath(),lock=acquireAttemptLock(p);assert.equal(lock.releaseIfSafe(),true);fs.writeFileSync(p,'');assert.throws(()=>acquireAttemptLock(p),/busy/);assert.equal(fs.existsSync(p),true);
  });
