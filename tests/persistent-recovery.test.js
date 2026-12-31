@@ -173,4 +173,26 @@ describe('Persistent request recovery', function () {
       assert.equal(fs.readdirSync(dir).filter(n => n.includes('.persistent.')).length, 1);
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   });
-});
+
+  it('reconciles a registered historical v1 persistent lock after PID reuse without replay', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgh-v1-crash-'));
+    try {
+      const file = path.join(dir, 'browser.lock');
+      const owner = '12345678-1234-1234-1234-123456789abc';
+      const pid = 2147483647;
+      const acquired = Date.now() - lock.SESSION_LOCK_IDLE_MS - 60000;
+      const rows = ['acquired', 'submission_uncertain'].map((phase, index) => ({
+        schema_version: 1, owner, pid, phase, observed_ms: acquired + index
+      }));
+      fs.writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+      fs.utimesSync(file, acquired / 1000, acquired / 1000);
+      const processInspector = () => ({state: 'present', started_ms: acquired + 7 * 24 * 60 * 60 * 1000});
+      assert.equal(lock.reconcileRegisteredPersistentLock(file, [owner], {processInspector}), true);
+      assert.equal(fs.existsSync(file), false);
+      const archive = JSON.parse(fs.readFileSync(path.join(dir, fs.readdirSync(dir)[0]), 'utf8'));
+      assert.equal(archive.replayPermitted, false);
+      assert.equal(archive.journal[0].schema_version, 1);
+      assert.equal(archive.journal.at(-1).phase, 'submission_uncertain');
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+ });

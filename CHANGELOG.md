@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.5.1 - 2026-12-31
+
+- Detect terminated Windows lock owners and reused PIDs using process creation timestamps, while preserving schema-version-1 journal compatibility.
+- Automatically archive eligible abandoned session journals after one idle hour with a reserved debug port; never replay uncertain requests.
+- Apply idle recovery to standard and persistent ChatGPT paths and route concurrent new requests to distinct available sessions.
+
 ## 3.5.0 - 2026-12-31
 
 - Route new ChatGPT requests to available configured sessions when the preferred session is locked.
