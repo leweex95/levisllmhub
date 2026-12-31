@@ -35,23 +35,40 @@ export function acquireAttemptLock(lockPath) {
     fs.fsyncSync(fd);
     phase = next;
   }
-  function releaseIfSafe() {
+  function release(allowUncertain) {
     if (closed) return false;
     closed = true;
     try {
       const original = fs.fstatSync(fd);
       fs.closeSync(fd);
-      if (!['acquired','finished'].includes(phase)) return false;
+      if (!['acquired','finished'].includes(phase) &&
+          !(allowUncertain && phase === 'submission_uncertain')) return false;
       const current = fs.lstatSync(lockPath);
       if (!current.isFile() || original.ino !== current.ino || original.dev !== current.dev) return false;
       const contents = fs.readFileSync(lockPath,'utf8');
       if (!contents.endsWith('\n') || !contents.trim().split('\n').every(line=>JSON.parse(line).owner===owner)) return false;
+      if (phase === 'submission_uncertain') {
+        // The persistent caller has already journaled the request. Preserve
+        // uncertainty before releasing local ownership; this never permits replay.
+        const evidence = readEvidence(lockPath);
+        const archive = lockPath + '.cleanup.' + owner + '.json';
+        const archiveFd = fs.openSync(archive, 'wx', 0o600);
+        try {
+          fs.writeFileSync(archiveFd, JSON.stringify({
+            schema_version: 1, disposition: 'local_cleanup_remote_uncertain',
+            replay_permitted: false, journal: evidence.bytes.trim().split('\n').map(JSON.parse)
+          }) + '\n');
+          fs.fsyncSync(archiveFd);
+        } finally { fs.closeSync(archiveFd); }
+      }
       fs.unlinkSync(lockPath);
       return true;
     } catch { return false; }
   }
+  const releaseIfSafe = () => release(false);
+  const releaseAfterCleanup = () => release(true);
   try { mark('acquired'); } catch (error) { try {fs.closeSync(fd);} catch {} throw error; }
-  return {owner,mark,releaseIfSafe};
+  return {owner,mark,releaseIfSafe,releaseAfterCleanup};
 }
 
 const NEXT_PHASES = {
