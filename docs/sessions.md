@@ -68,8 +68,11 @@ Only for an empty legacy lock, after confirming all callers stopped and the
 dedicated browser closed, explicitly abandon the original run as inconclusive:
 
 ```powershell
-node src/textgenhub/webui/chatgpt/recover-attempt-lock.js PORT --abandon-empty-legacy-after-local-quiescence PRIOR_RUN_ID
+node src/textgenhub/webui/chatgpt/recover-attempt-lock.js PORT --abandon-empty-legacy-after-local-quiescence PRIOR_RUN_ID_OR_UNKNOWN
 ```
+
+Use `unknown` when the original run ID cannot be established. This records a null
+ID and makes no claim about the original run.
 
 The command reserves the loopback port and durably archives the disposition
 before removing the exact empty lock. A nonempty or unknown lock remains blocked.
@@ -81,12 +84,14 @@ fresh isolated runtime and new execution identity, not a retry of the old run.
 
 If inspection reports `remote_outcome_uncertain`, do not use the empty legacy
 recovery command. Stop local callers, inspect and close the dedicated browser
-normally, and confirm the exact failed run is terminal. Use the SHA-256 from
+normally. Confirm the failed run is terminal if its ID is known. Use the SHA-256 from
 the read-only inspection (not the prompt or conversation identifier).
 
 ```powershell
-node src/textgenhub/webui/chatgpt/recover-attempt-lock.js PORT --abandon-uncertain-journal-after-local-quiescence PRIOR_RUN_ID JOURNAL_SHA256
+node src/textgenhub/webui/chatgpt/recover-attempt-lock.js PORT --abandon-uncertain-journal-after-local-quiescence PRIOR_RUN_ID_OR_UNKNOWN JOURNAL_SHA256
 ```
+
+Use `unknown` for the run ID if it cannot be established.
 
 This only accepts a well-formed, unchanged journal with an absent local
 owner and a reservable loopback port. It preserves the exact journal in a
