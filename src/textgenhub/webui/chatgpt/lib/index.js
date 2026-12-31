@@ -172,6 +172,8 @@ export async function launchControlledChromium({
         break; // Success!
       } catch (error) {
         if (attempt === maxRetries - 1) {
+          // Only terminate the process we spawned, never an existing browser.
+          if (chromeProcess.exitCode === null) chromeProcess.kill();
           globalLogger.error('Failed to launch controlled Chromium after retries', {
             error: error.message,
             attempts: maxRetries
@@ -182,7 +184,16 @@ export async function launchControlledChromium({
       }
     }
 
-    if (initialUrl === null) return { browser, page: null };
+    const owned = chromeProcess.exitCode === null && !!chromeProcess.pid
+      ? async () => {
+          try { await browser.close(); }
+          catch (error) {
+            if (chromeProcess.exitCode === null) chromeProcess.kill();
+            throw error;
+          }
+        }
+      : false;
+    if (initialUrl === null) return { browser, page: null, owned };
     const page = initialUrl === CHATGPT_URL ? await managedPage(browser) : await browser.newPage();
     if (initialUrl === CHATGPT_URL ? !isChatPage(page) : true) {
       await page.goto(initialUrl, { waitUntil: initialUrl === CHATGPT_URL ? 'networkidle2' : 'domcontentloaded' });
@@ -195,7 +206,7 @@ export async function launchControlledChromium({
       // Ignore positioning errors for launched browsers
     }
 
-    return { browser, page };
+    return { browser, page, owned };
   } catch (error) {
     globalLogger.error('Failed to launch controlled Chromium', { error: error.message });
     throw error;
