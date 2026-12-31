@@ -35,23 +35,40 @@ export function acquireAttemptLock(lockPath) {
     fs.fsyncSync(fd);
     phase = next;
   }
-  function releaseIfSafe() {
+  function release(allowUncertain) {
     if (closed) return false;
     closed = true;
     try {
       const original = fs.fstatSync(fd);
       fs.closeSync(fd);
-      if (!['acquired','finished'].includes(phase)) return false;
+      if (!['acquired','finished'].includes(phase) &&
+          !(allowUncertain && phase === 'submission_uncertain')) return false;
       const current = fs.lstatSync(lockPath);
       if (!current.isFile() || original.ino !== current.ino || original.dev !== current.dev) return false;
       const contents = fs.readFileSync(lockPath,'utf8');
       if (!contents.endsWith('\n') || !contents.trim().split('\n').every(line=>JSON.parse(line).owner===owner)) return false;
+      if (phase === 'submission_uncertain') {
+        // The persistent caller has already journaled the request. Preserve
+        // uncertainty before releasing local ownership; this never permits replay.
+        const evidence = readEvidence(lockPath);
+        const archive = lockPath + '.cleanup.' + owner + '.json';
+        const archiveFd = fs.openSync(archive, 'wx', 0o600);
+        try {
+          fs.writeFileSync(archiveFd, JSON.stringify({
+            schema_version: 1, disposition: 'local_cleanup_remote_uncertain',
+            replay_permitted: false, journal: evidence.bytes.trim().split('\n').map(JSON.parse)
+          }) + '\n');
+          fs.fsyncSync(archiveFd);
+        } finally { fs.closeSync(archiveFd); }
+      }
       fs.unlinkSync(lockPath);
       return true;
     } catch { return false; }
   }
+  const releaseIfSafe = () => release(false);
+  const releaseAfterCleanup = () => release(true);
   try { mark('acquired'); } catch (error) { try {fs.closeSync(fd);} catch {} throw error; }
-  return {owner,mark,releaseIfSafe};
+  return {owner,mark,releaseIfSafe,releaseAfterCleanup};
 }
 
 const NEXT_PHASES = {
@@ -182,7 +199,7 @@ export function reconcileAttemptLock(lockPath) {
  * during the evidence-preserving disposition.
  */
 export async function abandonLegacyEmptyLock(lockPath, port, {confirmedQuiescent=false, priorRunId}={}) {
-  if (confirmedQuiescent !== true || !/^[0-9]{1,20}$/.test(priorRunId ?? '') ||
+  if (confirmedQuiescent !== true || !(priorRunId == null || /^[0-9]{1,20}$/.test(priorRunId)) ||
       !Number.isInteger(port) || port<1 || port>65535 ||
       !lockPath.endsWith('sessions.json.'+port+'.lock')) throw new Error('Explicit local abandonment required');
   if (!fs.lstatSync(path.dirname(lockPath)).isDirectory()) throw new Error('Invalid session directory');
@@ -198,7 +215,7 @@ export async function abandonLegacyEmptyLock(lockPath, port, {confirmedQuiescent
     const original=fs.lstatSync(lockPath);
     if (!original.isFile() || original.size!==0) throw new Error('Not a legacy empty lock');
     const archive=lockPath+'.abandoned.'+randomUUID()+'.json';
-    const record={schema_version:1,prior_run_id:priorRunId,legacy_lock_bytes:0,
+    const record={schema_version:1,prior_run_id:priorRunId ?? null,legacy_lock_bytes:0,
       original_mtime_ms:Math.trunc(original.mtimeMs),recorded_ms:Date.now(),
       operator_confirmed_local_quiescence:true,loopback_port_reserved:true,
       disposition:'abandoned_inconclusive',remote_completion_verified:false,
@@ -238,8 +255,8 @@ export function recoveryDenialReason(error) {
   return error instanceof RecoveryDeniedError && allowed.has(error.reason) ? error.reason : 'unavailable';
 }
 
-export async function abandonUncertainJournal(lockPath, port, {confirmedQuiescent=false, priorRunId, journalSha256}={}) {
-  if (confirmedQuiescent !== true || !/^[0-9]{1,20}$/.test(priorRunId ?? '') ||
+export async function abandonUncertainJournal(lockPath, port, {confirmedQuiescent=false, priorRunId, journalSha256, automaticIdleRecovery=false}={}) {
+  if (confirmedQuiescent !== true || !(priorRunId == null || /^[0-9]{1,20}$/.test(priorRunId)) ||
       !/^[a-f0-9]{64}$/.test(journalSha256 ?? '') ||
       !Number.isInteger(port) || port<1 || port>65535 ||
       !lockPath.endsWith('sessions.json.'+port+'.lock')) throw new RecoveryDeniedError('invalid_confirmation_or_identity');
@@ -258,12 +275,14 @@ export async function abandonUncertainJournal(lockPath, port, {confirmedQuiescen
     try {original=readEvidence(lockPath);}
     catch(error){throw new RecoveryDeniedError(error.code==='ENOENT'?'journal_absent':'journal_unverifiable');}
     const {last}=original;
+    if (automaticIdleRecovery && (Date.now() - Math.max(original.stat.mtimeMs, last.observed_ms) < SESSION_LOCK_IDLE_MS)) throw new RecoveryDeniedError('journal_changed');
     if (!ownerGone(last.pid)) throw new RecoveryDeniedError('owner_active_or_unknown');
     if (!['submission_uncertain','response_observed','deletion_uncertain'].includes(last.phase)) throw new RecoveryDeniedError('phase_not_uncertain');
     if (createHash('sha256').update(original.bytes,'utf8').digest('hex')!==journalSha256) throw new RecoveryDeniedError('journal_digest_mismatch');
     const archive=lockPath+'.abandoned-journal.'+last.owner+'.json';
-    const record={schema_version:1,prior_run_id:priorRunId,journal_sha256:journalSha256,
-      phase:last.phase,recorded_ms:Date.now(),operator_confirmed_local_quiescence:true,
+    const record={schema_version:1,prior_run_id:priorRunId ?? null,journal_sha256:journalSha256,
+      phase:last.phase,recorded_ms:Date.now(),operator_confirmed_local_quiescence:!automaticIdleRecovery,
+      recovery_mode:automaticIdleRecovery?'idle_dead_owner':'operator',
       loopback_port_reserved:true,disposition:'abandoned_inconclusive',
       remote_completion_verified:false,response_delivery_verified:false,replay_permitted:false};
     const payload={...record,journal:original.bytes.trim().split('\n').map(JSON.parse)};
@@ -281,4 +300,26 @@ export async function abandonUncertainJournal(lockPath, port, {confirmedQuiescen
     try {if (guardFd!==undefined) {fs.closeSync(guardFd);fs.unlinkSync(guard);}}
     finally {await new Promise(resolve=>server.close(resolve));}
   }
+}
+
+// Age alone never authorizes takeover. Legacy/malformed journals lack an owner
+// and remain operator-recoverable. Uncertain requests are archived, never replayed.
+export const SESSION_LOCK_IDLE_MS = 60 * 60 * 1000;
+export async function reapIdleSessionLock(lockPath, port) {
+  try {
+    const evidence = readEvidence(lockPath);
+    if (Date.now() - Math.max(evidence.stat.mtimeMs, evidence.last.observed_ms) < SESSION_LOCK_IDLE_MS ||
+        !ownerGone(evidence.last.pid)) return false;
+    const phase = evidence.last.phase;
+    if (['acquired', 'finished'].includes(phase)) {
+      reconcileAttemptLock(lockPath);
+      return true;
+    }
+    if (!['submission_uncertain', 'response_observed', 'deletion_uncertain'].includes(phase)) return false;
+    await abandonUncertainJournal(lockPath, port, {
+      confirmedQuiescent: true, automaticIdleRecovery: true,
+      journalSha256: createHash('sha256').update(evidence.bytes, 'utf8').digest('hex')
+    });
+    return true;
+  } catch { return false; }
 }

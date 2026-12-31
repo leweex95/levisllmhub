@@ -3,7 +3,8 @@ import { argv } from 'process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { acquireAttemptLock } from './lib/attempt-lock.js';
+import { acquireSessionLock } from './lib/session-routing.js';
+import { cleanupBrowser } from './lib/browser-cleanup.js';
 import { classifyBrowserFailure } from './lib/errors.js';
 import { selectChatGPTModel, validateModelSelection } from './lib/model-selection.js';
 import { readConversationScope, writeConversationScope, prepareFreshChat, prepareScopedChat, verifyScopedResponse } from './lib/conversation-scope.js';
@@ -345,7 +346,7 @@ function parseArgs() {
 
   const { connectToExistingChrome, launchControlledChromium, ensureLoggedIn, sendPrompt, deleteConversation } = await import('./lib/index.js');
 
-  let browser, page, browserLaunched = false, disposableStarted = false, deletionAttempted = false;
+  let browser, page, closeOwned = false, browserLaunched = false, disposableStarted = false, deletionAttempted = false;
   const priorConversationIds = new Set();
   let stage = 'session';
   let attemptLock;
@@ -359,23 +360,19 @@ function parseArgs() {
     if (scope && sessionIndex !== null && sessionIndex !== scope.sessionIndex) {
       throw new Error('Scoped conversation session mismatch');
     }
-    const targetSession = resolveSessionIndex(sessionsData, scope?.sessionIndex ?? sessionIndex);
-    if (targetSession === null) {
-      console.error('No sessions found. Create one with: node src/textgenhub/chatgpt/init_session.js');
-      process.exit(1);
+    const preferredSession = resolveSessionIndex(sessionsData, scope?.sessionIndex ?? sessionIndex);
+    if (preferredSession === null || !getSessionByIndex(sessionsData, preferredSession)) {
+      throw new Error('Configured ChatGPT session not found');
     }
-
-    const selectedSession = getSessionByIndex(sessionsData, targetSession);
-    if (!selectedSession) {
-      console.error(`Session index ${targetSession} not found. Run: poetry run textgenhub sessions list`);
-      process.exit(1);
-    }
-
+    // Never move a bound conversation or a close/delete operation to another account.
+    const { session: selectedSession, lock, rerouted } = await acquireSessionLock(
+      sessionsData.sessions, preferredSession, getSessionsFilePath(),
+      { allowFallback: Boolean(prompt && !scopeFile && !deleteConversationId && !closeBrowser) }
+    );
+    const targetSession = selectedSession.index;
     const debugPort = selectedSession.debugPort || 9222;
-    // Serialize all CLI operations against the same browser, including non-deleting requests.
-    // ponytail: fail closed on contention; a killed process may leave a stale lock.
-    const lockPath = getSessionsFilePath() + '.' + debugPort + '.lock';
-    attemptLock = acquireAttemptLock(lockPath);
+    attemptLock = lock;
+    if (rerouted && !raw) console.log(JSON.stringify({ event: 'session_rerouted', sessionIndex: targetSession }));
     process.on('exit', () => attemptLock.releaseIfSafe());
     const browserURL = `http://127.0.0.1:${debugPort}`;
     const userDataDir = selectedSession.userDataDir || getDefaultUserDataDir();
@@ -396,7 +393,7 @@ function parseArgs() {
       } else if (!raw) {
         console.log(`Chrome session ${targetSession} not running, launching...`);
       }
-      ({ browser, page } = await launchControlledChromium({ userDataDir, debugPort, headless: false }));
+      ({ browser, page, owned: closeOwned } = await launchControlledChromium({ userDataDir, debugPort, headless: false }));
       browserLaunched = true;
     }
 
@@ -457,6 +454,7 @@ function parseArgs() {
           // Ignore disconnect errors during cleanup
         }
       }
+      else if (closeOwned) await cleanupBrowser(browser, closeOwned);
       process.exit(3);
     }
 
@@ -479,6 +477,7 @@ function parseArgs() {
       attemptLock.mark('finished');
       console.log(JSON.stringify({ event: 'chat_deleted', conversationId: deleteConversationId, response: '' }));
       if (closeBrowser) await browser.close();
+      else if (closeOwned) await cleanupBrowser(browser, closeOwned);
       process.exit(0);
     }
     if (deleteChat) {
@@ -496,7 +495,7 @@ function parseArgs() {
 
     // Restore last conversation if present AND we didn't just launch the browser.
     // If we just launched the browser, we want a fresh start (new chat).
-    if (!scopeFile && !deleteChat && !browserLaunched && selectedSession.lastConversationUrl && typeof selectedSession.lastConversationUrl === 'string') {
+    if (!rerouted && !scopeFile && !deleteChat && !browserLaunched && selectedSession.lastConversationUrl && typeof selectedSession.lastConversationUrl === 'string') {
       stage = 'fresh_chat';
       const expectedId = extractConversationFromUrl(selectedSession.lastConversationUrl);
       if (!expectedId) throw new Error('Saved ChatGPT conversation URL is invalid');
@@ -605,6 +604,8 @@ function parseArgs() {
 
     if (closeBrowser) {
       await browser.close();
+    } else if (closeOwned) {
+      await cleanupBrowser(browser, closeOwned);
     } else {
       if (!raw) {
         console.log(JSON.stringify({ event: 'session_kept_open', message: 'Browser session remains open for future use', timestamp: new Date().toISOString() }));
@@ -648,6 +649,7 @@ function parseArgs() {
         // Ignore disconnect errors during cleanup
       }
     }
+    else if (closeOwned) await cleanupBrowser(browser, closeOwned);
     process.exit(1);
   }
 })();

@@ -25,6 +25,16 @@ describe('Durable browser invocation lock', function () {
    assert.equal(lock.releaseIfSafe(),false);assert.equal(fs.existsSync(p),true);assert.throws(()=>acquireAttemptLock(p),/busy/);
   }
  });
+ it('archives uncertainty before releasing a locally cleaned persistent browser lock',function(){
+  const p=makePath(),lock=acquireAttemptLock(p);
+  lock.mark('submission_uncertain');
+  assert.equal(lock.releaseAfterCleanup(),true);
+  assert.equal(fs.existsSync(p),false);
+  const archive=JSON.parse(fs.readFileSync(p+'.cleanup.'+lock.owner+'.json','utf8'));
+  assert.equal(archive.disposition,'local_cleanup_remote_uncertain');
+  assert.equal(archive.replay_permitted,false);
+  assert.equal(archive.journal.at(-1).phase,'submission_uncertain');
+ });
  it('releases pre-submission ownership but blocks legacy locks',function(){
   const p=makePath(),lock=acquireAttemptLock(p);assert.equal(lock.releaseIfSafe(),true);fs.writeFileSync(p,'');assert.throws(()=>acquireAttemptLock(p),/busy/);assert.equal(fs.existsSync(p),true);
  });
@@ -73,11 +83,11 @@ describe('Durable browser invocation lock', function () {
   fs.writeFileSync(p,'');
   await assert.rejects(abandonLegacyEmptyLock(p,port,{priorRunId:'123'}));
   assert.equal(fs.existsSync(p),true);
-  const report=await abandonLegacyEmptyLock(p,port,{confirmedQuiescent:true,priorRunId:'123'});
+  const report=await abandonLegacyEmptyLock(p,port,{confirmedQuiescent:true,priorRunId:null});
   assert.equal(report.state,'legacy_abandoned');assert.equal(report.remote_completion_verified,false);
   assert.equal(report.replay_permitted,false);assert.equal(fs.existsSync(p),false);
   const archive=fs.readdirSync(path.dirname(p)).find(f=>f.includes('.abandoned.'));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(p),archive),'utf8')).prior_run_id,'123');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(path.dirname(p),archive),'utf8')).prior_run_id,null);
  });
  it('refuses active debug listener and nonempty journal without modifying lock',async function(){
   const server=await testPort(),port=server.address().port;
@@ -102,12 +112,12 @@ describe('Durable browser invocation lock', function () {
   await assert.rejects(abandonUncertainJournal(p,port,{...opts,confirmedQuiescent:false}));
   await assert.rejects(abandonUncertainJournal(p,port,{...opts,journalSha256:'0'.repeat(64)}), {reason:'journal_digest_mismatch'});
   assert.equal(fs.existsSync(p),true);
-  const result=await abandonUncertainJournal(p,port,opts);
+  const result=await abandonUncertainJournal(p,port,{...opts,priorRunId:null});
   assert.equal(result.state,'journal_abandoned');assert.equal(result.remote_completion_verified,false);
   assert.equal(result.replay_permitted,false);assert.equal(fs.existsSync(p),false);
   const archive=fs.readdirSync(path.dirname(p)).find(f=>f.includes('.abandoned-journal.'));
   const evidence=JSON.parse(fs.readFileSync(path.join(path.dirname(p),archive),'utf8'));
-  assert.equal(evidence.journal_sha256,status.journal_sha256);
+  assert.equal(evidence.journal_sha256,status.journal_sha256);assert.equal(evidence.prior_run_id,null);
   assert.equal(evidence.journal.at(-1).phase,'submission_uncertain');
  });
  it('refuses uncertain journal recovery while its owner or browser listener is present',async function(){

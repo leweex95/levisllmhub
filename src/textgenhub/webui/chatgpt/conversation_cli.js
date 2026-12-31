@@ -16,6 +16,8 @@ import { conversationIdFrom, createHandle, attachHandle, assertIdentity, snapsho
 import { prepareRequest, transition, inspectTurns, turnBaseline, historyEvidence, historyBaseline, anchoredSnapshot, classifyProblem, recordOutage, retryDelay, duration, applyObservation, observeState, digest, renderedPromptDigest, submissionObserved, requestHydrated, baselineEnd, matchesObservedPrompt } from './lib/request-lifecycle.js';
 import { accountIdentity, restrictionFor, recordRestriction } from './lib/account-restrictions.js';
 import { managedPage, closeOtherPages, requiresConversationNavigation, recoverSuspendedNavigation } from './lib/managed-page.js';
+import { cleanupBrowser } from './lib/browser-cleanup.js';
+import { acquireSessionLock } from './lib/session-routing.js';
 
 // The persistent interface emits its own content-free diagnostics.
 globalLogger.log = () => {};
@@ -165,7 +167,7 @@ function migrate(req) {
 async function main() {
   const [command, ...args] = process.argv.slice(2);
   const options = Object.fromEntries(args.reduce((acc, arg, i) => { if (arg.startsWith('--')) acc.push([arg.slice(2), args[i + 1]]); return acc; }, []));
-  let operationLock, targetLock, accountLock, browserLock, browser;
+  let operationLock, targetLock, accountLock, browserLock, browser, owned = false;
   try {
     if (command === 'restriction-clear') {
       if (!Object.hasOwn(options, 'confirm-provider-available')) throw new Error('Provider availability confirmation required');
@@ -174,7 +176,7 @@ async function main() {
       accountLock = await takeLock(registryPath + '.account.' + key + '.lock');
       browserLock = await takeLock(sessionsPath + '.' + (session.debugPort || 9222) + '.lock');
       try {
-        ({ browser } = await connected(session));
+        ({ browser, owned = false } = await connected(session));
         await verifyProfile(browser, session);
         const page = await managedPage(browser);
         await page.goto('https://chatgpt.com/', { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -187,7 +189,7 @@ async function main() {
           return { cleared: true };
         });
       } finally {
-        if (browser) { await browser.disconnect().catch(() => {}); browser = null; }
+        await cleanupBrowser(browser, owned); browser = null; owned = false;
         browserLock.releaseIfSafe(); browserLock = null;
       }
     }
@@ -275,7 +277,7 @@ async function main() {
       accountLock = await takeLock(registryPath + '.account.' + accountIdentity(session) + '.lock');
       browserLock = await takeLock(lockPath);
       try {
-        ({ browser } = await connected(session));
+        ({ browser, owned = false } = await connected(session));
         await verifyProfile(browser, session);
         const addressed = { ...item, conversationId: candidate };
         const page = await openVerifiedPage(browser, addressed, false);
@@ -291,7 +293,7 @@ async function main() {
         await save();
         return result(handle, options['request-id'], item, 'submitted');
       } finally {
-        if (browser) { await browser.disconnect().catch(() => {}); browser = null; }
+        await cleanupBrowser(browser, owned); browser = null; owned = false;
         browserLock.releaseIfSafe(); browserLock = null;
         accountLock.releaseIfSafe(); accountLock = null;
       }
@@ -310,7 +312,7 @@ async function main() {
       accountLock = await takeLock(registryPath + '.account.' + accountIdentity(session) + '.lock');
       browserLock = await takeLock(sessionsPath + '.' + (session.debugPort || 9222) + '.lock');
       try {
-        ({ browser } = await runBrowserOperation('browser_connection', () => connected(session)));
+        ({ browser, owned = false } = await runBrowserOperation('browser_connection', () => connected(session)));
         await runBrowserOperation('profile_verification', () => verifyProfile(browser, session));
         // A suspended tab can retain its URL while its renderer is unusable.
         const page = await recoverSuspendedNavigation(force =>
@@ -336,7 +338,7 @@ async function main() {
         const diagnostic = safeOperationDiagnostic(error);
         throw Object.assign(fail('service_unavailable', 'browser_verification_interrupted'), diagnostic);
       } finally {
-        if (browser) { await browser.disconnect().catch(() => {}); browser = null; }
+        await cleanupBrowser(browser, owned); browser = null; owned = false;
         browserLock.releaseIfSafe(); browserLock = null;
         accountLock.releaseIfSafe(); accountLock = null;
       }
@@ -375,9 +377,9 @@ async function main() {
       if (command === 'submit') throw Object.assign(fail(hold.state, hold.reason), { hold });
       return result(handle, id, item, hold.state, hold);
     }
-    const session = getSession(item.session);
-    const accountKey = accountIdentity(session);
-    const lockPath = sessionsPath + '.' + (session.debugPort || 9222) + '.lock';
+    let session = getSession(item.session);
+    let accountKey = accountIdentity(session);
+    let lockPath = sessionsPath + '.' + (session.debugPort || 9222) + '.lock';
     // Recover only the exact lock owned by this persisted persistent submission.
     if (req?.lockOwner && fs.existsSync(lockPath)) {
       try { reconcilePersistentLock(lockPath, req.lockOwner); } catch {}
@@ -391,10 +393,25 @@ async function main() {
     for (let attempt = 0; attempt < attempts; attempt++) {
       let phase = 'connect';
       try {
-        accountLock = await takeLock(registryPath + '.account.' + accountKey + '.lock');
+        if (command === 'submit' && !item.conversationId && !Object.keys(item.requests || {}).length) {
+          // A handle without a remote conversation can still choose a free profile.
+          // Reserve the browser first, then acquire the account lock without waiting
+          // to avoid deadlock with operations that acquire the account first.
+          const sessions = JSON.parse(fs.readFileSync(sessionsPath, 'utf8')).sessions || [];
+          const selected = await acquireSessionLock(sessions, item.session, sessionsPath, {allowFallback:true});
+          browserLock = selected.lock;
+          session = selected.session;
+          accountKey = accountIdentity(session);
+          lockPath = sessionsPath + '.' + (session.debugPort || 9222) + '.lock';
+          try { accountLock = acquireAttemptLock(registryPath + '.account.' + accountKey + '.lock'); }
+          catch { throw fail('service_unavailable', 'operation_lock_busy'); }
+          if (selected.rerouted) { item.session = session.index; await save(); }
+        } else {
+          accountLock = await takeLock(registryPath + '.account.' + accountKey + '.lock');
+        }
         const restriction = await transaction(r => restrictionFor(r, accountKey));
         if (command === 'submit' && restriction) throw fail(restriction.state, 'account_restriction');
-        browserLock = await runBrowserOperation('browser_lock', () => takeLock(lockPath, 15000, async () => {
+        if (!browserLock) browserLock = await runBrowserOperation('browser_lock', () => takeLock(lockPath, 15000, async () => {
           // A different conversation may own an interrupted submission on this port.
           // Only the exact persisted owner can authorize archiving its dead lock.
           const owners = await transaction(r => Object.values(r.conversations).flatMap(c =>
@@ -402,7 +419,7 @@ async function main() {
           return reconcileRegisteredPersistentLock(lockPath, [...owners, ...registeredBrowserOwners(sessionsPath)]);
         }));
         phase = 'connect';
-        ({ browser } = await runBrowserOperation('browser_connection', () => connected(session)));
+        ({ browser, owned = false } = await runBrowserOperation('browser_connection', () => connected(session)));
         phase = 'profile';
         await runBrowserOperation('profile_verification', () => verifyProfile(browser, session));
         phase = 'open';
@@ -554,8 +571,12 @@ async function main() {
           return result(handle, id, item, state, { ...safe, reason: error.state ? error.message : phase + '_interrupted',
             ...(temporaryConversation ? { permanent: false } : {}), retryAfterMs: retryDelay(item.breaker, Date.now()) });
       } finally {
-        if (browser) { try { await browser.disconnect(); } catch {} browser = null; }
-        if (browserLock) { browserLock.releaseIfSafe(); browserLock = null; }
+        const cleaned = await cleanupBrowser(browser, owned); browser = null; owned = false;
+        if (browserLock) {
+          if (cleaned) browserLock.releaseAfterCleanup();
+          else browserLock.releaseIfSafe();
+          browserLock = null;
+        }
         if (accountLock) { accountLock.releaseIfSafe(); accountLock = null; }
       }
       await sleep(Math.min(2000, retryDelay(item.breaker, Date.now())));

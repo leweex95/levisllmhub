@@ -25,6 +25,22 @@ poetry run textgenhub sessions init --index 0
 poetry run textgenhub sessions init --index 2
 ```
 
+## Session routing and idle locks
+
+New ChatGPT prompts prefer the requested session and try other configured
+sessions in index order when its browser lock is busy. A rerouted one-shot
+prompt starts a fresh chat. Persistent handles may choose a different session
+only before their first submission. Existing conversations, scoped chats,
+deletions and browser-close operations stay pinned.
+
+On contention, TextGenHub can archive a well-formed session lock after at least
+one hour without a journal update, provided its owner process is gone. For
+uncertain operations the debug port must also be free. The archive records
+that the remote outcome is unknown and never authorizes replay. Active owners,
+malformed or empty legacy locks, and occupied ports for uncertain requests
+require investigation. If all eligible sessions are busy, the request fails
+without being submitted.
+
 ## Recovering Sessions
 
 If sessions are corrupted or you're moving to a new machine:
@@ -68,8 +84,11 @@ Only for an empty legacy lock, after confirming all callers stopped and the
 dedicated browser closed, explicitly abandon the original run as inconclusive:
 
 ```powershell
-node src/textgenhub/webui/chatgpt/recover-attempt-lock.js PORT --abandon-empty-legacy-after-local-quiescence PRIOR_RUN_ID
+node src/textgenhub/webui/chatgpt/recover-attempt-lock.js PORT --abandon-empty-legacy-after-local-quiescence PRIOR_RUN_ID_OR_UNKNOWN
 ```
+
+Use `unknown` when the original run ID cannot be established. This records a null
+ID and makes no claim about the original run.
 
 The command reserves the loopback port and durably archives the disposition
 before removing the exact empty lock. A nonempty or unknown lock remains blocked.
@@ -81,12 +100,14 @@ fresh isolated runtime and new execution identity, not a retry of the old run.
 
 If inspection reports `remote_outcome_uncertain`, do not use the empty legacy
 recovery command. Stop local callers, inspect and close the dedicated browser
-normally, and confirm the exact failed run is terminal. Use the SHA-256 from
+normally. Confirm the failed run is terminal if its ID is known. Use the SHA-256 from
 the read-only inspection (not the prompt or conversation identifier).
 
 ```powershell
-node src/textgenhub/webui/chatgpt/recover-attempt-lock.js PORT --abandon-uncertain-journal-after-local-quiescence PRIOR_RUN_ID JOURNAL_SHA256
+node src/textgenhub/webui/chatgpt/recover-attempt-lock.js PORT --abandon-uncertain-journal-after-local-quiescence PRIOR_RUN_ID_OR_UNKNOWN JOURNAL_SHA256
 ```
+
+Use `unknown` for the run ID if it cannot be established.
 
 This only accepts a well-formed, unchanged journal with an absent local
 owner and a reservable loopback port. It preserves the exact journal in a
@@ -96,4 +117,4 @@ execution claim is separate and must also be dispositioned or isolated.
 
 ### Explicit task-scoped conversations
 
-A caller may set `TEXTGENHUB_CONVERSATION_SCOPE_FILE` for one task lifetime to an absolute, initially nonexistent file in a private temporary directory. Call ChatGPT with `delete_chat=False`, `max_trials=1`, and preferably `close=False`. The first call opens a new conversation; later calls resume only the recorded conversation and account session. Use a distinct file for each unrelated task or run. The caller owns cleanup of the file, serialization of requests for the scope, and any remote chat retention decisions. If a conversation is missing, a fresh chat can be opened before submission. An uncertain submission is never automatically replayed or unlocked. Scope state contains conversation IDs; do not log or publish it.
+A caller may set `TEXTGENHUB_CONVERSATION_SCOPE_FILE` for one task lifetime to an absolute, initially nonexistent file in a private temporary directory. Call ChatGPT with `delete_chat=False`, `max_trials=1`, and preferably `close=False`. The first call opens a new conversation; later calls resume only the recorded conversation and account session. Use a distinct file for each unrelated task or run. The caller owns cleanup of the file, serialization of requests for the scope, and any remote chat retention decisions. If a conversation is missing, a fresh chat can be opened before submission. An uncertain submission is never automatically replayed. An eligible idle local lock may be archived as described above. Scope state contains conversation IDs; do not log or publish it.
