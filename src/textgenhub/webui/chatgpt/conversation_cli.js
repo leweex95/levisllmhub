@@ -10,7 +10,7 @@ import { stableSnapshot } from './lib/snapshot-stability.js';
 import { globalLogger } from './lib/logger.js';
 import { registeredBrowserOwners } from './lib/provider-lock-owners.js';
 import { diagnostic, registrySummary } from './lib/conversation-health.js';
-import { acquireAttemptLock, inspectAttemptLock, reconcileAttemptLock, reconcilePersistentLock, reconcileRegisteredPersistentLock } from './lib/attempt-lock.js';
+import { acquireAttemptLock, inspectAttemptLock, reconcileAttemptLock, reconcilePersistentLock, reconcileRegisteredPersistentLock, reapIdleSessionLock } from './lib/attempt-lock.js';
 import { connectToExistingChrome, launchControlledChromium, ensureLoggedIn, prepareComposerAndSubmit } from './lib/index.js';
 import { conversationIdFrom, createHandle, attachHandle, assertIdentity, snapshotMatchesIdentity } from './lib/conversation-store.js';
 import { prepareRequest, transition, inspectTurns, turnBaseline, historyEvidence, historyBaseline, anchoredSnapshot, classifyProblem, recordOutage, retryDelay, duration, applyObservation, observeState, digest, renderedPromptDigest, submissionObserved, requestHydrated, baselineEnd, matchesObservedPrompt } from './lib/request-lifecycle.js';
@@ -49,11 +49,13 @@ async function takeLock(file, timeout = 120000, recover = null) {
         throw error;
       }
       const evidence = inspectAttemptLock(file);
-      if (recover && evidence.state === 'remote_outcome_uncertain') {
-        const recovered = await recover();
-        if (!recovered && fs.existsSync(file)) throw fail('service_unavailable', 'browser_lock_unowned');
-      }
-      if (evidence.recovery_permitted) {
+      if (recover) {
+        if (evidence.recovery_permitted) {
+          try { reconcileAttemptLock(file); } catch {}
+          if (!fs.existsSync(file)) continue;
+        }
+        await recover(evidence);
+      } else if (evidence.recovery_permitted) {
         try { reconcileAttemptLock(file); } catch {}
       }
       if (Date.now() >= deadline) throw fail('service_unavailable', 'operation_lock_busy');
@@ -384,9 +386,7 @@ async function main() {
     if (req?.lockOwner && fs.existsSync(lockPath)) {
       try { reconcilePersistentLock(lockPath, req.lockOwner); } catch {}
     }
-    if (fs.existsSync(lockPath) && inspectAttemptLock(lockPath).recovery_permitted) {
-      try { reconcileAttemptLock(lockPath); } catch {}
-    }
+    if (fs.existsSync(lockPath)) await reapIdleSessionLock(lockPath, session.debugPort || 9222);
     if (command !== 'submit' && retryDelay(item.breaker, Date.now()) > 0)
       return result(handle, id, item, 'service_unavailable', { retryAfterMs: retryDelay(item.breaker, Date.now()) });
     const attempts = command === 'submit' ? 1 : 3;
@@ -411,12 +411,19 @@ async function main() {
         }
         const restriction = await transaction(r => restrictionFor(r, accountKey));
         if (command === 'submit' && restriction) throw fail(restriction.state, 'account_restriction');
-        if (!browserLock) browserLock = await runBrowserOperation('browser_lock', () => takeLock(lockPath, 15000, async () => {
+        if (!browserLock) browserLock = await runBrowserOperation('browser_lock', () => takeLock(lockPath, 15000, async evidence => {
           // A different conversation may own an interrupted submission on this port.
           // Only the exact persisted owner can authorize archiving its dead lock.
-          const owners = await transaction(r => Object.values(r.conversations).flatMap(c =>
-            Object.values(c.requests || {}).map(q => q.lockOwner).filter(Boolean)));
-          return reconcileRegisteredPersistentLock(lockPath, [...owners, ...registeredBrowserOwners(sessionsPath)]);
+          if (evidence.state === 'remote_outcome_uncertain') {
+            const owners = await transaction(r => Object.values(r.conversations).flatMap(c =>
+              Object.values(c.requests || {}).map(q => q.lockOwner).filter(Boolean)));
+            if (reconcileRegisteredPersistentLock(lockPath,
+              [...owners, ...registeredBrowserOwners(sessionsPath)])) return true;
+            const recovered = await reapIdleSessionLock(lockPath, session.debugPort || 9222);
+            if (!recovered && fs.existsSync(lockPath)) throw fail('service_unavailable', 'browser_lock_unowned');
+            return recovered;
+          }
+          return reapIdleSessionLock(lockPath, session.debugPort || 9222);
         }));
         phase = 'connect';
         ({ browser, owned = false } = await runBrowserOperation('browser_connection', () => connected(session)));

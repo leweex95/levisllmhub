@@ -2,7 +2,9 @@ import { acquireAttemptLock, reapIdleSessionLock } from './attempt-lock.js';
 
 // Acquire before choosing a session. Only a new prompt may move to another
 // profile. Bound conversations and destructive operations must keep affinity.
-export async function acquireSessionLock(sessions, preferred, sessionsPath, {allowFallback=false}={}) {
+export async function acquireSessionLock(sessions, preferred, sessionsPath, {
+  allowFallback=false, processInspector
+}={}) {
   const first = sessions.find(s => s.index === preferred);
   if (!first) throw new Error('Configured session not found');
   const candidates = [first, ...(allowFallback ? sessions.filter(s => s !== first)
@@ -18,7 +20,7 @@ export async function acquireSessionLock(sessions, preferred, sessionsPath, {all
       try { lock = acquireAttemptLock(lockPath); }
       catch (error) {
         if (error.message !== 'Browser session is busy or has a stale lock' ||
-            !await reapIdleSessionLock(lockPath, port)) throw error;
+            !await reapIdleSessionLock(lockPath, port, {processInspector})) throw error;
         lock = acquireAttemptLock(lockPath);
       }
       return {session, lock, rerouted: session.index !== preferred};

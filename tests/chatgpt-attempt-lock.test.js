@@ -6,18 +6,29 @@ const net = require('node:net');
 const {spawnSync}=require('node:child_process');
 const {pathToFileURL}=require('node:url');
 describe('Durable browser invocation lock', function () {
- let acquireAttemptLock, inspectAttemptLock, reconcileAttemptLock, abandonLegacyEmptyLock, abandonUncertainJournal, dirs;
- before(async function () { ({acquireAttemptLock,inspectAttemptLock,reconcileAttemptLock,abandonLegacyEmptyLock,abandonUncertainJournal}=await import('../src/textgenhub/webui/chatgpt/lib/attempt-lock.js')); });
+  let acquireAttemptLock, inspectAttemptLock, reconcileAttemptLock, abandonLegacyEmptyLock, abandonUncertainJournal, SESSION_LOCK_IDLE_MS, dirs;
+  before(async function () { ({acquireAttemptLock,inspectAttemptLock,reconcileAttemptLock,abandonLegacyEmptyLock,abandonUncertainJournal,SESSION_LOCK_IDLE_MS}=await import('../src/textgenhub/webui/chatgpt/lib/attempt-lock.js')); });
  beforeEach(function () { dirs=[]; });
  afterEach(function () { for(const dir of dirs)fs.rmSync(dir,{recursive:true,force:true}); });
- function makePath(){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'attempt-lock-'));dirs.push(dir);return path.join(dir,'session.lock');}
- it('persists phases and releases on successful cleanup',function(){
+  function makePath(){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'attempt-lock-'));dirs.push(dir);return path.join(dir,'session.lock');}
+  function writeV1(p, phase='submission_uncertain', acquired=Date.now()-SESSION_LOCK_IDLE_MS-60000, pid=2147483647) {
+   const owner='12345678-1234-1234-1234-123456789abc';
+   const phases=phase==='acquired'?['acquired']:phase==='finished'
+    ?['acquired','submission_uncertain','response_observed','finished']
+    :['acquired',phase];
+   fs.writeFileSync(p,phases.map(name=>JSON.stringify({schema_version:1,owner,pid,phase:name,observed_ms:acquired})).join('\n')+'\n');
+   fs.utimesSync(p,acquired/1000,acquired/1000);
+   return acquired;
+  }
+  it('persists phases and releases on successful cleanup',function(){
   const p=makePath(),lock=acquireAttemptLock(p);
   assert.throws(()=>acquireAttemptLock(p),/busy/);
   lock.mark('submission_uncertain');lock.mark('response_observed');lock.mark('deletion_uncertain');lock.mark('finished');
   const rows=fs.readFileSync(p,'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(rows.map(r=>r.phase),['acquired','submission_uncertain','response_observed','deletion_uncertain','finished']);
-  assert.equal(new Set(rows.map(r=>r.owner)).size,1);assert.equal(lock.releaseIfSafe(),true);assert.equal(fs.existsSync(p),false);
+   assert.deepEqual(rows.map(r=>r.phase),['acquired','submission_uncertain','response_observed','deletion_uncertain','finished']);
+   assert.equal(new Set(rows.map(r=>r.owner)).size,1);assert.equal(lock.releaseIfSafe(),true);assert.equal(fs.existsSync(p),false);
+   assert.ok(rows.every(r=>r.schema_version===2&&Number.isSafeInteger(r.process_started_ms)&&r.process_started_ms>0));
+   assert.ok(rows.every(r=>r.process_started_ms===rows[0].process_started_ms));
  });
  it('retains uncertain submissions and cleanup',function(){
   for(const phase of ['submission_uncertain','deletion_uncertain']){
@@ -47,11 +58,12 @@ describe('Durable browser invocation lock', function () {
   const child=spawnSync(process.execPath,['--input-type=module','-e',code],{encoding:'utf8'});
   assert.equal(child.status,0,child.stderr);
  }
- it('reconciles only provably abandoned acquired or finished journals; retains archive',function(){
-  for(const phase of ['acquired','finished']){
-   const p=makePath();abandoned(p,phase);
-   assert.equal(inspectAttemptLock(p).recovery_permitted,true);
-   const report=reconcileAttemptLock(p);
+  it('reconciles only provably abandoned acquired or finished journals; retains archive',function(){
+   for(const phase of ['acquired','finished']){
+    const p=makePath();abandoned(p,phase);
+    const processInspector=()=>({state:'absent'});
+    assert.equal(inspectAttemptLock(p,{processInspector}).recovery_permitted,true);
+    const report=reconcileAttemptLock(p,{processInspector});
    assert.equal(report.phase,phase);assert.equal(report.replay_permitted,false);
    assert.equal(report.response_delivery_verified,false);assert.equal(fs.existsSync(p),false);
    const files=fs.readdirSync(path.dirname(p));assert.equal(files.length,1);
@@ -59,17 +71,57 @@ describe('Durable browser invocation lock', function () {
    assert.equal(archive.journal.at(-1).phase,phase);assert.equal(archive.replay_permitted,false);
    const next=acquireAttemptLock(p);assert.equal(next.releaseIfSafe(),true);
   }
- });
- it('does not reconcile dead-owner uncertain, current-owner, malformed or legacy records',function(){
-  const p=makePath();abandoned(p,'submission_uncertain');
-  assert.equal(inspectAttemptLock(p).state,'remote_outcome_uncertain');assert.throws(()=>reconcileAttemptLock(p));assert.equal(fs.existsSync(p),true);
-  const q=makePath(),active=acquireAttemptLock(q);assert.equal(inspectAttemptLock(q).state,'owner_active_or_unknown');
-  assert.throws(()=>reconcileAttemptLock(q));assert.equal(active.releaseIfSafe(),true);
+  });
+   it('does not reconcile dead-owner uncertain, current-owner, malformed or legacy records',function(){
+   const p=makePath();abandoned(p,'submission_uncertain');
+   const terminated=()=>({state:'absent'});
+   assert.equal(inspectAttemptLock(p,{processInspector:terminated}).state,'remote_outcome_uncertain');
+   assert.throws(()=>reconcileAttemptLock(p,{processInspector:terminated}));assert.equal(fs.existsSync(p),true);
+   const q=makePath(),active=acquireAttemptLock(q);
+   const row=JSON.parse(fs.readFileSync(q,'utf8').trim());
+   const sameProcess=()=>({state:'present',started_ms:row.process_started_ms});
+   assert.equal(inspectAttemptLock(q,{processInspector:sameProcess}).state,'owner_active_or_unknown');
+   assert.throws(()=>reconcileAttemptLock(q,{processInspector:sameProcess}));assert.equal(active.releaseIfSafe(),true);
   for(const data of ['', '{"schema_version":1}', '{}\n']){
    const r=makePath();fs.writeFileSync(r,data);assert.equal(inspectAttemptLock(r).recovery_permitted,false);
    assert.throws(()=>reconcileAttemptLock(r));assert.equal(fs.readFileSync(r,'utf8'),data);
   }
- });
+  });
+
+  it('uses process creation time to recognize terminated owners and reused PIDs in v1 and v2 journals',function(){
+   const p=makePath(),acquired=writeV1(p);
+   const dead=inspectAttemptLock(p,{processInspector:()=>({state:'absent'})});
+   assert.equal(dead.state,'remote_outcome_uncertain');
+   assert.equal(dead.owner_status,'dead');
+   const reused=inspectAttemptLock(p,{processInspector:()=>({state:'present',started_ms:acquired+7*24*60*60*1000})});
+   assert.equal(reused.state,'remote_outcome_uncertain');
+   assert.equal(reused.owner_status,'reused');
+   assert.equal(reused.recovery_permitted,false);
+   const current=makePath();abandoned(current,'acquired');
+   const rows=fs.readFileSync(current,'utf8').trim().split('\n').map(JSON.parse);
+   const expected=rows[0].process_started_ms;
+   const stale=Date.now()-SESSION_LOCK_IDLE_MS-60000;
+   for(const row of rows) row.observed_ms=stale;
+   fs.writeFileSync(current,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+   fs.utimesSync(current,stale/1000,stale/1000);
+   assert.equal(inspectAttemptLock(current,{
+    processInspector:()=>({state:'present',started_ms:expected+7*24*60*60*1000})
+   }).owner_status,'reused');
+  });
+
+  it('fails closed when process creation metadata is inaccessible',async function(){
+   const p=makePath(),acquired=writeV1(p,'acquired');
+   const inspect=()=>inspectAttemptLock(p,{processInspector:()=>({state:'unknown'})});
+   assert.equal(inspect().state,'owner_active_or_unknown');
+   assert.equal(inspect().recovery_permitted,false);
+   const portServer=await testPort(),port=portServer.address().port;
+   await new Promise(resolve=>portServer.close(resolve));
+   const sessionLock=path.join(path.dirname(p),'sessions.json.'+port+'.lock');
+   writeV1(sessionLock,'acquired',acquired);
+   assert.equal(await (await import('../src/textgenhub/webui/chatgpt/lib/attempt-lock.js'))
+    .reapIdleSessionLock(sessionLock,port,{processInspector:()=>({state:'unknown'})}),false);
+   assert.equal(fs.existsSync(sessionLock),true);
+  });
 
  async function testPort(){
   const server=net.createServer();
@@ -104,11 +156,12 @@ describe('Durable browser invocation lock', function () {
  it('archives an exact dead-owner uncertain journal only after explicit local confirmation',async function(){
   const server=await testPort(),port=server.address().port;
   await new Promise(resolve=>server.close(resolve));
-  const p=path.join(path.dirname(makePath()),'sessions.json.'+port+'.lock');
-  abandoned(p,'submission_uncertain');
-  const status=inspectAttemptLock(p);
-  assert.equal(status.state,'remote_outcome_uncertain');assert.match(status.journal_sha256,/^[a-f0-9]{64}$/);
-  const opts={confirmedQuiescent:true,priorRunId:'123',journalSha256:status.journal_sha256};
+   const p=path.join(path.dirname(makePath()),'sessions.json.'+port+'.lock');
+   abandoned(p,'submission_uncertain');
+   const processInspector=()=>({state:'absent'});
+   const status=inspectAttemptLock(p,{processInspector});
+   assert.equal(status.state,'remote_outcome_uncertain');assert.match(status.journal_sha256,/^[a-f0-9]{64}$/);
+   const opts={confirmedQuiescent:true,priorRunId:'123',journalSha256:status.journal_sha256,processInspector};
   await assert.rejects(abandonUncertainJournal(p,port,{...opts,confirmedQuiescent:false}));
   await assert.rejects(abandonUncertainJournal(p,port,{...opts,journalSha256:'0'.repeat(64)}), {reason:'journal_digest_mismatch'});
   assert.equal(fs.existsSync(p),true);
