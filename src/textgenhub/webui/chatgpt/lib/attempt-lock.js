@@ -199,7 +199,7 @@ export function reconcileAttemptLock(lockPath) {
  * during the evidence-preserving disposition.
  */
 export async function abandonLegacyEmptyLock(lockPath, port, {confirmedQuiescent=false, priorRunId}={}) {
-  if (confirmedQuiescent !== true || !/^[0-9]{1,20}$/.test(priorRunId ?? '') ||
+  if (confirmedQuiescent !== true || !(priorRunId == null || /^[0-9]{1,20}$/.test(priorRunId)) ||
       !Number.isInteger(port) || port<1 || port>65535 ||
       !lockPath.endsWith('sessions.json.'+port+'.lock')) throw new Error('Explicit local abandonment required');
   if (!fs.lstatSync(path.dirname(lockPath)).isDirectory()) throw new Error('Invalid session directory');
@@ -215,7 +215,7 @@ export async function abandonLegacyEmptyLock(lockPath, port, {confirmedQuiescent
     const original=fs.lstatSync(lockPath);
     if (!original.isFile() || original.size!==0) throw new Error('Not a legacy empty lock');
     const archive=lockPath+'.abandoned.'+randomUUID()+'.json';
-    const record={schema_version:1,prior_run_id:priorRunId,legacy_lock_bytes:0,
+    const record={schema_version:1,prior_run_id:priorRunId ?? null,legacy_lock_bytes:0,
       original_mtime_ms:Math.trunc(original.mtimeMs),recorded_ms:Date.now(),
       operator_confirmed_local_quiescence:true,loopback_port_reserved:true,
       disposition:'abandoned_inconclusive',remote_completion_verified:false,
@@ -256,7 +256,7 @@ export function recoveryDenialReason(error) {
 }
 
 export async function abandonUncertainJournal(lockPath, port, {confirmedQuiescent=false, priorRunId, journalSha256}={}) {
-  if (confirmedQuiescent !== true || !/^[0-9]{1,20}$/.test(priorRunId ?? '') ||
+  if (confirmedQuiescent !== true || !(priorRunId == null || /^[0-9]{1,20}$/.test(priorRunId)) ||
       !/^[a-f0-9]{64}$/.test(journalSha256 ?? '') ||
       !Number.isInteger(port) || port<1 || port>65535 ||
       !lockPath.endsWith('sessions.json.'+port+'.lock')) throw new RecoveryDeniedError('invalid_confirmation_or_identity');
@@ -279,7 +279,7 @@ export async function abandonUncertainJournal(lockPath, port, {confirmedQuiescen
     if (!['submission_uncertain','response_observed','deletion_uncertain'].includes(last.phase)) throw new RecoveryDeniedError('phase_not_uncertain');
     if (createHash('sha256').update(original.bytes,'utf8').digest('hex')!==journalSha256) throw new RecoveryDeniedError('journal_digest_mismatch');
     const archive=lockPath+'.abandoned-journal.'+last.owner+'.json';
-    const record={schema_version:1,prior_run_id:priorRunId,journal_sha256:journalSha256,
+    const record={schema_version:1,prior_run_id:priorRunId ?? null,journal_sha256:journalSha256,
       phase:last.phase,recorded_ms:Date.now(),operator_confirmed_local_quiescence:true,
       loopback_port_reserved:true,disposition:'abandoned_inconclusive',
       remote_completion_verified:false,response_delivery_verified:false,replay_permitted:false};
