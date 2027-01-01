@@ -1,6 +1,7 @@
 import { composerSelectors, replaceComposerText } from './composer.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { recordManagedBrowser } from './managed-browser-identity.js';
 import { runBrowserOperation } from './browser-operation.js';
 import puppeteer from 'puppeteer';
 import { NoPageError, LoginRequiredError, SessionInvalidError, ScrapeError, SubmissionUncertainError, ResponseTimeoutError } from './errors.js';
@@ -83,7 +84,8 @@ export async function launchControlledChromium({
   debugPort = 9222,
   disableThrottlingFlags = true,
   headless = false,
-  initialUrl = CHATGPT_URL
+  initialUrl = CHATGPT_URL,
+  sessionsPath = null
 } = {}) {
   // Use persistent profile directory for session persistence
   const defaultUserDataDir = process.env.CHATGPT_PROFILE ||
@@ -189,6 +191,11 @@ export async function launchControlledChromium({
       }
     }
 
+    if (sessionsPath && process.env.TEXTGENHUB_IDLE_CLOSE_ENABLED === '1') {
+      // Failure to establish ownership disables idle closure for this launch.
+      try { await recordManagedBrowser(browser, actualUserDataDir, debugPort, chromeProcess.pid, sessionsPath); }
+      catch { /* The browser remains available for normal use. */ }
+    }
     const owned = chromeProcess.exitCode === null && !!chromeProcess.pid
       ? async () => {
           try { await browser.close(); }

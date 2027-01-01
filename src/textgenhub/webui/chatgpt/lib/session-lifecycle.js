@@ -381,6 +381,8 @@ export async function initializeSession({
       state: 'candidate_created',
       target_index: index,
       previous_session_id: previous?.id || null,
+      previous_profile: previous?.userDataDir || null,
+      previous_debug_port: previous?.debugPort || null,
       candidate_session_id: candidate.id,
       candidate_profile: candidate.userDataDir,
       candidate_debug_port: candidate.debugPort,

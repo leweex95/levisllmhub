@@ -81,7 +81,7 @@ async function connected(session) {
   try {
     return await connectToExistingChrome({ browserURL: 'http://127.0.0.1:' + port, deferPage: true });
   } catch {
-    return await launchControlledChromium({ userDataDir: session.userDataDir, debugPort: port, headless: false, initialUrl: null });
+    return await launchControlledChromium({ userDataDir: session.userDataDir, debugPort: port, headless: false, initialUrl: null, sessionsPath });
   }
 }
 async function verifyProfile(browser, session) {

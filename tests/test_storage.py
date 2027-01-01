@@ -167,6 +167,7 @@ def _retired_fixture(state, profiles, sessions, *, age_days=8):
     profile = profiles / "retired"
     profile.mkdir()
     (profile / "data").write_bytes(b"retired")
+    (profile / "Local State").write_text(json.dumps({"profile": {"info_cache": {"Default": {}}}}))
     now = datetime.now(timezone.utc)
     data = json.loads(sessions.read_text())
     record = {
@@ -181,7 +182,8 @@ def _retired_fixture(state, profiles, sessions, *, age_days=8):
     journal = Path(str(sessions) + ".lifecycle." + transaction + ".json")
     journal.write_text(json.dumps({"schema_version": 2, "state": "committed",
         "operation": "session_reinitialization", "transaction_id": transaction,
-        "previous_session_id": "retired-id"}))
+        "previous_session_id": "retired-id", "previous_profile": str(profile),
+        "previous_debug_port": record["session"]["debugPort"]}))
     return profile, journal
 
 
@@ -216,17 +218,17 @@ def test_interrupted_deletion_revalidates_identity(storage_layout, monkeypatch):
     state, profiles, _, _, sessions = storage_layout
     profile, _ = _retired_fixture(state, profiles, sessions)
     monkeypatch.setattr(storage, "_current_process_start", lambda _: 123456)
-    remove = storage.shutil.rmtree
-    def denied(path):
+    remove = storage._remove_retired_profile
+    def denied(path, token):
         if path == profile:
             raise PermissionError("access denied")
-        remove(path)
-    monkeypatch.setattr(storage.shutil, "rmtree", denied)
+        remove(path, token)
+    monkeypatch.setattr(storage, "_remove_retired_profile", denied)
     result = storage.cleanup_storage(apply=True)
     assert result["cleanup_result"]["target_errors"] == 1
     journal = state / "storage-maintenance-journal.json"
     assert json.loads(journal.read_text())["state"] == "intent"
-    monkeypatch.setattr(storage.shutil, "rmtree", remove)
+    monkeypatch.setattr(storage, "_remove_retired_profile", remove)
     storage.cleanup_storage(apply=True)
     assert not profile.exists()
     assert json.loads(journal.read_text())["state"] == "completed"
@@ -248,17 +250,17 @@ def test_interrupted_target_replacement_is_never_deleted(storage_layout, monkeyp
     state, profiles, _, _, sessions = storage_layout
     profile, _ = _retired_fixture(state, profiles, sessions)
     monkeypatch.setattr(storage, "_current_process_start", lambda _: 123456)
-    remove = storage.shutil.rmtree
-    def denied(path):
+    remove = storage._remove_retired_profile
+    def denied(path, token):
         if path == profile:
             raise PermissionError("access denied")
-        remove(path)
-    monkeypatch.setattr(storage.shutil, "rmtree", denied)
+        remove(path, token)
+    monkeypatch.setattr(storage, "_remove_retired_profile", denied)
     storage.cleanup_storage(apply=True)
     profile.rename(profiles / "original")
     profile.mkdir()
     (profile / "keep").write_text("replacement")
-    monkeypatch.setattr(storage.shutil, "rmtree", remove)
+    monkeypatch.setattr(storage, "_remove_retired_profile", remove)
     result = storage.cleanup_storage(apply=True)
     assert result["cleanup_result"]["target_errors"] == 1
     assert (profile / "keep").exists()
@@ -289,3 +291,77 @@ def test_only_verified_journal_temporary_files_are_reclaimed(storage_layout, mon
     assert result["cleanup_result"]["target_errors"] == 0
     assert not duplicate.exists()
     assert unknown.exists()
+
+
+@pytest.mark.parametrize("failure", ["partial", "missing", "marker_changed", "access_denied"])
+def test_retired_recovery_requires_original_evidence(storage_layout, monkeypatch, failure):
+    state, profiles, _, _, sessions = storage_layout
+    profile, _ = _retired_fixture(state, profiles, sessions)
+    monkeypatch.setattr(storage, "_current_process_start", lambda _: 123456)
+    remove = storage._remove_retired_profile
+    def interrupt(path, token):
+        (path / "data").unlink()
+        (path / "Local State").unlink()
+        raise PermissionError("simulated Windows access denied")
+    monkeypatch.setattr(storage, "_remove_retired_profile", interrupt)
+    result = storage.cleanup_storage(apply=True)
+    assert result["cleanup_result"]["target_errors"] == 1
+    journal = state / "storage-maintenance-journal.json"
+    original = journal.read_bytes()
+    marker = profile / storage._RETIREMENT_MARKER
+    assert marker.exists()
+    monkeypatch.setattr(storage, "_remove_retired_profile", remove)
+    if failure == "missing":
+        marker.unlink()
+        profile.rmdir()
+    elif failure == "marker_changed":
+        marker.write_text("0" * 32)
+    elif failure == "access_denied":
+        def denied(_path, _token):
+            raise PermissionError("access denied")
+        monkeypatch.setattr(storage, "_remove_retired_profile", denied)
+    result = storage.cleanup_storage(apply=True)
+    if failure in ("partial", "missing"):
+        assert not profile.exists()
+        assert json.loads(journal.read_text())["state"] == "completed"
+    else:
+        assert result["cleanup_result"]["target_errors"] == 1
+        assert journal.read_bytes() == original
+        assert profile.exists()
+
+
+@pytest.mark.parametrize("dependency", ["auth", "nested", "second_profile", "missing_binding", "missing_local_state", "reference"])
+def test_retirement_dependency_blocks_deletion(storage_layout, monkeypatch, dependency):
+    state, profiles, _, _, sessions = storage_layout
+    profile, journal = _retired_fixture(state, profiles, sessions)
+    data = json.loads(sessions.read_text())
+    retired = data["metadata"]["retiredSessions"][0]["session"]
+    if dependency == "auth":
+        retired["authenticationDependencies"] = ["shared"]
+    elif dependency == "nested":
+        data["sessions"][0]["userDataDir"] = str(profile / "nested")
+    elif dependency == "second_profile":
+        (profile / "Profile 1").mkdir()
+    elif dependency == "missing_local_state":
+        (profile / "Local State").unlink()
+    elif dependency == "missing_binding":
+        evidence = json.loads(journal.read_text())
+        del evidence["previous_profile"]
+        journal.write_text(json.dumps(evidence))
+    else:
+        (state / "conversations.json").write_text(json.dumps({"conversations": {"x": {"session": 1}}}))
+    sessions.write_text(json.dumps(data))
+    monkeypatch.setattr(storage, "_current_process_start", lambda _: 123456)
+    storage.cleanup_storage(apply=True)
+    assert profile.exists()
+
+
+def test_qualification_is_read_only_and_reports_permissions(storage_layout):
+    state, _, profile, cache, _ = storage_layout
+    before = sorted(str(p) for p in state.rglob("*"))
+    report = storage.qualify_storage()
+    assert report["read_only"]
+    assert report["estimated_reclaimable_bytes"] > 0
+    assert any(t["path"] == str(cache) and t["root_permissions"] for t in report["targets"])
+    assert sorted(str(p) for p in state.rglob("*")) == before
+    assert profile.exists()

@@ -10,7 +10,7 @@ const PROCESS_START_TOLERANCE_MS = 250;
 let cachedLocalProcessIdentity;
 const processIdentityCache = new Map();
 
-function readProcessIdentity(pid) {
+export function readProcessIdentity(pid) {
   if (process.platform === 'win32') {
     // process.kill(pid, 0) reports EPERM for some valid Windows PIDs and does
     // not distinguish a reused PID. Query the kernel creation timestamp instead.
@@ -201,7 +201,7 @@ export function acquireAttemptLock(lockPath, { idleMaintenance = false } = {}) {
           const temporary = activity + '.' + randomUUID() + '.tmp';
           const out = fs.openSync(temporary, 'wx', 0o600);
           try {
-            fs.writeFileSync(out, JSON.stringify({ schema_version: 1, observed_ms: Date.now() }));
+            fs.writeFileSync(out, JSON.stringify({ schema_version: 1, observed_ms: Date.now(), activity_id: randomUUID() }));
             fs.fsyncSync(out);
           } finally { fs.closeSync(out); }
           fs.renameSync(temporary, activity);

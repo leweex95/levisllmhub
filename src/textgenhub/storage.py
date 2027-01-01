@@ -324,6 +324,9 @@ def _registry() -> tuple[dict[str, Any] | None, list[str]]:
             normalized = os.path.normcase(os.path.abspath(user_data))
             if normalized in paths:
                 errors.append("duplicate_profile_path")
+            if any(_inside(Path(normalized), Path(other)) or _inside(Path(other), Path(normalized))
+                   for other in paths if other != normalized):
+                errors.append("overlapping_profile_paths")
             paths.add(normalized)
         except (OSError, ValueError):
             errors.append("invalid_profile_path")
@@ -353,6 +356,9 @@ def _retired_references(data: dict[str, Any] | None) -> tuple[set[str], bool]:
         session = record.get("session") if isinstance(record, dict) else None
         if isinstance(session, dict) and isinstance(session.get("id"), str):
             known[session["id"]] = session.get("index")
+    if any(metadata.get(key) or (data or {}).get(key)
+           for key in ("authenticationDependencies", "authDependencies", "sharedProfileIds")):
+        ambiguous = True
     for key in ("retiredSessionAliases", "legacyScopeSessionAliases"):
         aliases = metadata.get(key, {})
         if not isinstance(aliases, dict):
@@ -428,7 +434,11 @@ def _retirement_status(record: dict[str, Any], references: set[str], ambiguous: 
         if (journal.get("schema_version") != 2 or journal.get("state") != "committed" or
                 journal.get("operation") != "session_reinitialization" or
                 journal.get("transaction_id") != transaction or
-                journal.get("previous_session_id") != identity):
+                journal.get("previous_session_id") != identity or
+                journal.get("previous_debug_port") != session.get("debugPort") or
+                not isinstance(journal.get("previous_profile"), str) or
+                os.path.normcase(os.path.abspath(journal["previous_profile"])) !=
+                os.path.normcase(os.path.abspath(session["userDataDir"]))):
             raise ValueError("unverified journal")
     except (OSError, KeyError, ValueError, TypeError, AttributeError):
         reasons.append("retirement_journal_unresolved")
@@ -441,6 +451,27 @@ def _retirement_status(record: dict[str, Any], references: set[str], ambiguous: 
             reasons.append("retention_period_not_elapsed")
     except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
         reasons.append("retirement_timestamp_invalid")
+    if any(session.get(key) for key in ("authenticationDependencies", "authDependencies", "sharedProfileIds")):
+        reasons.append("authentication_dependency_present")
+    profile = Path(session.get("userDataDir", ""))
+    try:
+        # Multiple Chrome profiles can share credentials under one user-data root.
+        if profile.exists():
+            if any(re.fullmatch(r"(?:Profile [0-9]+|Guest Profile|System Profile)", p.name, re.I)
+                   for p in profile.iterdir()):
+                reasons.append("additional_chrome_profile")
+            local_state = profile / "Local State"
+            if local_state.exists():
+                if not _safe_components(local_state, profile):
+                    raise ValueError("unsafe local state")
+                state = json.loads(local_state.read_text(encoding="utf-8"))
+                cache = state.get("profile", {}).get("info_cache", {})
+                if not isinstance(cache, dict) or set(cache) != {"Default"}:
+                    reasons.append("authentication_profile_ownership_ambiguous")
+            elif not (profile / _RETIREMENT_MARKER).is_file():
+                reasons.append("authentication_profile_ownership_ambiguous")
+    except (OSError, ValueError, TypeError, AttributeError):
+        reasons.append("authentication_profile_ownership_ambiguous")
     if ambiguous:
         reasons.append("conversation_reference_inventory_ambiguous")
     uncertain = ambiguous or any(reason in reasons for reason in (
@@ -1183,6 +1214,75 @@ def _maintenance_journal(record: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+_RETIREMENT_MARKER = ".textgenhub-retirement-deletion.json"
+
+
+def _retirement_marker(target: Path, token: str, *, create: bool = False) -> bool:
+    marker = target / _RETIREMENT_MARKER
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32}", token):
+        return False
+    if not _safe_components(marker, target):
+        return False
+    try:
+        if create:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, token.encode("ascii"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        info = marker.lstat()
+        return (stat.S_ISREG(info.st_mode) and not _is_reparse(marker, info) and
+                info.st_size == 32 and marker.read_text(encoding="ascii") == token)
+    except (OSError, UnicodeError):
+        return False
+
+
+def _remove_retired_profile(target: Path, token: str) -> None:
+    # Preserve the ownership marker until every other child has been removed.
+    if not _retirement_marker(target, token):
+        raise ValueError("retirement_marker_unverified")
+    for child in target.iterdir():
+        if child.name == _RETIREMENT_MARKER:
+            continue
+        info = child.lstat()
+        if _is_reparse(child, info):
+            raise ValueError("retirement_reparse_point")
+        if stat.S_ISDIR(info.st_mode):
+            shutil.rmtree(child)
+        elif stat.S_ISREG(info.st_mode):
+            child.unlink()
+        else:
+            raise ValueError("retirement_unknown_file_type")
+    if not _retirement_marker(target, token):
+        raise ValueError("retirement_marker_changed")
+    (target / _RETIREMENT_MARKER).unlink()
+    target.rmdir()
+
+
+def _known_cleanup_path(path: Path, kind: str) -> bool:
+    data, errors = _registry()
+    if errors or not data or not path.is_absolute():
+        return False
+    root = _profile_root()
+    if not _inside(path, root) or not _safe_components(path, root):
+        return False
+    for record in data.get("metadata", {}).get("retiredSessions", []):
+        if kind == "retired_profile" and Path(record["session"]["userDataDir"]) == path and path.parent == root:
+            return True
+    for session in data["sessions"]:
+        profile = Path(session["userDataDir"])
+        if profile.parent != root:
+            continue
+        if kind == "profile_cache" and any(path == profile / relative for relative in _CACHE_DIRS):
+            return True
+        if kind == "chromium_model" and path in (
+            profile / "OptGuideOnDeviceModel", profile / "Default" / "OptGuideOnDeviceModel"
+        ):
+            return True
+    return False
+
+
 def _delete_cache_targets(manifest: dict[str, Any], operation_id: str) -> dict[str, Any]:
     def candidates(report):
         return ([dict(item, target_kind="profile_cache") for item in report["cache_cleanup_candidates"]
@@ -1220,15 +1320,17 @@ def _delete_cache_targets(manifest: dict[str, Any], operation_id: str) -> dict[s
                   and item["target_kind"] == pending.get("kind")]
         try:
             old_path = Path(pending["path"])
-            if not _inside(old_path, _profile_root()) or not _safe_components(old_path, _profile_root()):
+            if not _known_cleanup_path(old_path, pending.get("kind")):
                 raise ValueError("unsafe")
-            if not old_path.exists():
+            try:
+                old_path.lstat()
+            except FileNotFoundError:
                 pending["state"] = "completed"
                 _maintenance_journal(pending)
                 pending = None
                 chosen = candidates(manifest)
         except (OSError, KeyError, TypeError, ValueError):
-            pass
+            chosen = []
         if pending and pending.get("kind") == "maintenance_temp":
             temp = Path(pending.get("path", ""))
             try:
@@ -1288,10 +1390,27 @@ def _delete_cache_targets(manifest: dict[str, Any], operation_id: str) -> dict[s
                 raise ValueError("target_identity_or_inventory_changed")
             if pending and (pending.get("identity") != identity or pending.get("path") != str(target)):
                 raise ValueError("interrupted_target_identity_changed")
-            journal = {"schema_version": 1, "state": "intent", "operation_id": operation_id,
-                       "path": str(target), "kind": item["target_kind"], "identity": identity}
-            _maintenance_journal(journal)
-            shutil.rmtree(target)
+            if item["target_kind"] == "retired_profile":
+                if pending:
+                    if not _retirement_marker(target, pending.get("retirement_token")):
+                        raise ValueError("interrupted_retirement_marker_unverified")
+                    journal = dict(pending)
+                else:
+                    if (target / _RETIREMENT_MARKER).exists():
+                        raise ValueError("unexpected_retirement_marker")
+                    token = uuid.uuid4().hex
+                    journal = {"schema_version": 1, "state": "intent", "operation_id": operation_id,
+                               "path": str(target), "kind": item["target_kind"], "identity": identity,
+                               "retirement_token": token}
+                    _maintenance_journal(journal)
+                    if not _retirement_marker(target, token, create=True):
+                        raise ValueError("retirement_marker_creation_failed")
+                _remove_retired_profile(target, journal["retirement_token"])
+            else:
+                journal = {"schema_version": 1, "state": "intent", "operation_id": operation_id,
+                           "path": str(target), "kind": item["target_kind"], "identity": identity}
+                _maintenance_journal(journal)
+                shutil.rmtree(target)
             journal["state"] = "completed"
             _maintenance_journal(journal)
             pending = None
@@ -1607,6 +1726,114 @@ def track_generation(provider: str | None = None):
         return wrapped
 
     return decorate
+
+
+def _permission_probe(path: Path) -> dict[str, Any]:
+    """Request access handles without deleting, writing or changing ACLs."""
+    if os.name != "nt":
+        return {"owner_uid": path.stat().st_uid, "delete": os.access(path, os.W_OK),
+                "parent_delete_child": os.access(path.parent, os.W_OK | os.X_OK),
+                "method": "posix_access_advisory"}
+    from ctypes import wintypes
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    invalid = ctypes.c_void_p(-1).value
+
+    def access(target, mask):
+        handle = create(str(target), mask, 7, None, 3, 0x02200000, None)
+        if handle == invalid:
+            return {"allowed": False, "error": ctypes.get_last_error()}
+        kernel.CloseHandle(handle)
+        return {"allowed": True, "error": None}
+
+    get_security = advapi.GetNamedSecurityInfoW
+    get_security.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+                             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p,
+                             ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    get_security.restype = wintypes.DWORD
+    convert = advapi.ConvertSidToStringSidW
+    convert.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    convert.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    owner, descriptor, sid = ctypes.c_void_p(), ctypes.c_void_p(), wintypes.LPWSTR()
+    code = get_security(str(path), 1, 1, ctypes.byref(owner), None, None, None, ctypes.byref(descriptor))
+    owner_sid = None
+    if code == 0:
+        try:
+            if convert(owner, ctypes.byref(sid)):
+                try:
+                    owner_sid = sid.value
+                finally:
+                    kernel.LocalFree(ctypes.cast(sid, ctypes.c_void_p))
+        finally:
+            kernel.LocalFree(descriptor)
+    return {"owner_sid": owner_sid, "owner_error": int(code) if code else None,
+            "delete": access(path, 0x10000), "parent_delete_child": access(path.parent, 0x40),
+            "add_file": access(path, 0x2) if path.is_dir() else None, "method": "windows_access_handles"}
+
+
+def qualify_storage() -> dict[str, Any]:
+    report = inspect_storage(cleanup_plan=True)
+    targets = [dict(x, target_kind="profile_cache") for x in report["cache_cleanup_candidates"]
+               if x.get("selected_by_cache_budget") and x.get("eligible")]
+    targets += report["lifecycle_cleanup_candidates"] + report["verified_temporary_targets"]
+    blockers = list(report["quiescence"]["reasons"])
+    results = []
+    for item in targets:
+        target = Path(item["path"])
+        issues = []
+        probes = []
+        # Bound qualification cost and fail closed if the complete tree cannot be checked.
+        pending = [target]
+        while pending:
+            if len(probes) >= 10000:
+                issues.append("permission_inventory_limit")
+                break
+            path = pending.pop()
+            try:
+                info = path.lstat()
+                if _is_reparse(path, info):
+                    issues.append("reparse_point")
+                    continue
+                permission = _permission_probe(path)
+                probes.append((path, permission))
+                if os.name == "nt":
+                    if not permission.get("owner_sid"):
+                        issues.append("owner_unavailable")
+                    if not (permission["delete"]["allowed"] or permission["parent_delete_child"]["allowed"]):
+                        issues.append("delete_access_denied")
+                elif not permission["delete"] and not permission["parent_delete_child"]:
+                    issues.append("delete_access_denied")
+                if stat.S_ISDIR(info.st_mode):
+                    pending.extend(path.iterdir())
+            except OSError:
+                issues.append("permission_inventory_unreadable")
+        results.append({"path": str(target), "kind": item["target_kind"],
+                        "allocated_bytes": item.get("allocated_bytes"),
+                        "root_permissions": probes[0][1] if probes else None,
+                        "checked_entries": len(probes), "blockers": sorted(set(issues))})
+        blockers.extend(issues)
+    try:
+        state_permissions = _permission_probe(_session_file().parent)
+        if os.name == "nt" and not state_permissions["add_file"]["allowed"]:
+            blockers.append("journal_directory_write_denied")
+    except OSError:
+        state_permissions = None
+        blockers.append("journal_directory_unavailable")
+    skipped = [{"path": row["path"], "reasons": row.get("exclusion_reasons", [])}
+               for row in report["entries"] + report["cache_cleanup_candidates"]
+               if not row.get("eligible")]
+    return {"schema_version": 1, "read_only": True, "disk": report["disk"],
+            "estimated_reclaimable_bytes": sum(x["allocated_bytes"] or 0 for x in results),
+            "targets": results, "skipped": skipped, "state_permissions": state_permissions,
+            "blockers": sorted(set(blockers)), "qualification_ready": not blockers,
+            "limitations": ["Access handles are point-in-time checks. Sharing violations and later ACL changes can still block deletion.",
+                            "No deletion or write permission is exercised."]}
 
 
 def format_summary(manifest: dict[str, Any]) -> str:

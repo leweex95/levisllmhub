@@ -329,6 +329,8 @@ def main():
     storage_subparsers = storage_parser.add_subparsers(dest="action", required=True)
     storage_inspect = storage_subparsers.add_parser("inspect", help="Read-only storage inventory")
     storage_inspect.add_argument("--json", action="store_true", help="Print structured ownership and eligibility data")
+    storage_qualify = storage_subparsers.add_parser("qualify", help="Read-only permission and reclaimability assessment")
+    storage_qualify.add_argument("--json", action="store_true", help="Print private qualification evidence")
     storage_cleanup = storage_subparsers.add_parser("cleanup", help="Plan or apply cache-only cleanup")
     cleanup_mode = storage_cleanup.add_mutually_exclusive_group(required=True)
     cleanup_mode.add_argument("--dry-run", action="store_true", help="Report eligible cache cleanup without changes")
@@ -446,8 +448,11 @@ def main():
         timestamp = datetime.now().isoformat()
 
         if args.provider == "storage":
-            from textgenhub.storage import cleanup_storage, format_summary, inspect_storage
+            from textgenhub.storage import cleanup_storage, format_summary, inspect_storage, qualify_storage
 
+            if args.action == "qualify":
+                print(json.dumps(qualify_storage(), ensure_ascii=False, sort_keys=True))
+                sys.exit(0)
             if args.action == "inspect":
                 report = inspect_storage()
             else:

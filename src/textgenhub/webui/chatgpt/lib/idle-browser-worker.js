@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { acquireAttemptLock } from './attempt-lock.js';
 import { resolveSession } from './session-lifecycle.js';
 import { readConversationDom } from './conversation-dom.js';
+import { browserReceiptPath, browserIdentity, browserProcessIdentity, sameBrowser } from './managed-browser-identity.js';
 
 export function idleTimeoutMs(env = process.env) {
   const seconds = Number(env.TEXTGENHUB_IDLE_TIMEOUT_SECONDS ?? 600);
@@ -55,64 +56,103 @@ function noUncertainRecovery(sessionsPath, session) {
   return true;
 }
 
-async function run(sessionsPath, port) {
-  if (process.env.TEXTGENHUB_IDLE_CLOSE_ENABLED !== '1' || !/^\d+$/.test(port)) return;
+// A worker must observe a complete idle interval itself. Navigation, new tabs,
+ // focus, drafts and trusted input all reset that interval.
+export function observePageActivity(readDom) {
+  let state = window.__textgenhubIdleObservation;
+  if (!state) {
+    state = window.__textgenhubIdleObservation = { token: Math.random(), count: 0 };
+    for (const name of ['keydown', 'pointerdown', 'input', 'scroll', 'touchstart', 'focus'])
+      window.addEventListener(name, event => { if (event.isTrusted) state.count++; }, true);
+  }
+  const draft = [...document.querySelectorAll('[contenteditable="true"],textarea,input')]
+    .some(e => (e.value || e.innerText || '').trim().length > 0);
+  return { token: state.token, count: state.count, busy: document.hasFocus() || draft || readDom.generating };
+}
+
+// Evaluate the DOM and observer together in the page, without navigating it.
+async function observeBrowser(browser, allowed) {
+  const pages = await browser.pages();
+  if (!pages.length) throw new Error('Browser pages unavailable');
+  const observations = [];
+  for (const page of pages) {
+    const url = new URL(page.url());
+    if (!allowed(url)) throw new Error('Unmanaged browser tab');
+    const snapshot = await page.evaluate(readConversationDom);
+    const activity = await page.evaluate(observePageActivity, snapshot);
+    if (snapshot.problem || snapshot.generating ||
+        (url.pathname.startsWith('/c/') && !snapshot.turns?.at(-1)?.finished)) activity.busy = true;
+    observations.push({ url: page.url(), ...activity });
+  }
+  return observations;
+}
+
+export async function runIdleWorker(sessionsPath, port, {
+  connect = async () => {
+    const { connectToExistingChrome } = await import('./index.js');
+    return (await connectToExistingChrome({ browserURL: 'http://127.0.0.1:' + port, deferPage: true })).browser;
+  },
+  identify = browserIdentity, processIdentity = browserProcessIdentity,
+  observe = observeBrowser, acquire = acquireAttemptLock,
+  now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  allowed = url => url.origin === 'https://chatgpt.com',
+  timeout = idleTimeoutMs(),
+} = {}) {
+  if (!/^\d+$/.test(port) || !path.isAbsolute(sessionsPath)) return false;
   const lockPath = sessionsPath + '.' + port + '.lock';
-  const timeout = idleTimeoutMs();
-  while (true) {
-    const remaining = remainingIdleMs(readPlain(lockPath + '.activity.json'), Date.now(), timeout);
-    if (remaining === null) return;
-    if (remaining > 0) {
-      await new Promise(resolve => setTimeout(resolve, remaining));
-      continue;
+  const activityPath = lockPath + '.activity.json';
+  let browser, lock;
+  try {
+    const activity = readPlain(activityPath);
+    if (remainingIdleMs(activity, now(), timeout) === null) return false;
+    const receipt = readPlain(browserReceiptPath(sessionsPath, port));
+    const registry = readPlain(sessionsPath);
+    const all = [...registry.sessions, ...(registry.metadata?.retiredSessions || []).map(r => r.session)];
+    const matches = all.filter(s => s.debugPort === Number(port));
+    if (matches.length !== 1) return false;
+    const session = resolveSession(registry, null, matches[0].id);
+    if (session.provider && session.provider !== 'chatgpt') return false;
+    if (!noUncertainRecovery(sessionsPath, session)) return false;
+    // Do not open a diagnostic tab while another operation owns the session.
+    lock = acquire(lockPath, { idleMaintenance: true });
+    browser = await connect();
+    if (!sameBrowser(receipt, await identify(browser, session.userDataDir))) return false;
+    lock.releaseIfSafe(); lock = null;
+    let last = now(), previous = null;
+    while (true) {
+      const currentActivity = readPlain(activityPath);
+      if (JSON.stringify(currentActivity) !== JSON.stringify(activity) ||
+          remainingIdleMs(currentActivity, now(), timeout) === null) return false;
+      const observations = await observe(browser, allowed);
+      const signature = JSON.stringify(observations);
+      if (observations.some(o => o.busy) || signature !== previous) last = now();
+      previous = signature;
+      if (now() - last >= timeout && remainingIdleMs(currentActivity, now(), timeout) === 0) break;
+      await sleep(Math.min(1000, timeout));
     }
-    let lock, browser;
-    try {
-      lock = acquireAttemptLock(lockPath, { idleMaintenance: true });
-      const again = remainingIdleMs(readPlain(lockPath + '.activity.json'), Date.now(), timeout);
-      if (again === null) return;
-      if (again > 0) continue;
-      const registry = readPlain(sessionsPath);
-      const all = [...registry.sessions, ...(registry.metadata?.retiredSessions || []).map(r => r.session)];
-      const matches = all.filter(s => s.debugPort === Number(port));
-      if (matches.length !== 1) return;
-      const session = resolveSession(registry, null, matches[0].id);
-      if (session.provider && session.provider !== 'chatgpt') return;
-      if (!noUncertainRecovery(sessionsPath, session)) return;
-      const { connectToExistingChrome } = await import('./index.js');
-      ({ browser } = await connectToExistingChrome({ browserURL: 'http://127.0.0.1:' + port, deferPage: true }));
-      const diagnostic = await browser.newPage();
-      try {
-        await diagnostic.goto('chrome://version/', { waitUntil: 'domcontentloaded', timeout: 10000 });
-        const profile = await diagnostic.$eval('#profile_path', e => e.textContent.trim());
-        const normalize = p => process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
-        if (normalize(path.dirname(profile)) !== normalize(session.userDataDir)) return;
-      } finally { await diagnostic.close().catch(() => {}); }
-      for (const page of await browser.pages()) {
-        const url = new URL(page.url());
-        if (url.protocol !== 'https:' || url.hostname !== 'chatgpt.com') return;
-        // Preserve a focused window or unsent draft, including manual activity.
-        if (await page.evaluate(() => document.hasFocus() ||
-            !!document.querySelector('[contenteditable="true"]:not(:empty),textarea:not(:placeholder-shown)'))) return;
-        const snapshot = await page.evaluate(readConversationDom);
-        if (snapshot.generating || (url.pathname.startsWith('/c/') &&
-            !snapshot.turns?.at(-1)?.finished)) return;
-      }
-      // Registry writers and inference use the same session lock.
-      if (remainingIdleMs(readPlain(lockPath + '.activity.json'), Date.now(), timeout) !== 0 ||
-          resolveSession(readPlain(sessionsPath), null, session.id).debugPort !== Number(port) ||
-          !noUncertainRecovery(sessionsPath, session)) return;
-      await browser.close();
-      browser = null;
-      return;
-    } catch { return; }
-    finally {
-      if (browser) await browser.disconnect().catch(() => {});
-      lock?.releaseIfSafe();
-    }
+    lock = acquire(lockPath, { idleMaintenance: true });
+    const finalActivity = readPlain(activityPath);
+    const finalSession = resolveSession(readPlain(sessionsPath), null, session.id);
+    if (JSON.stringify(finalActivity) !== JSON.stringify(activity) ||
+        remainingIdleMs(finalActivity, now(), timeout) !== 0 ||
+        finalSession.debugPort !== Number(port) || finalSession.userDataDir !== session.userDataDir ||
+        !noUncertainRecovery(sessionsPath, finalSession) ||
+        !sameBrowser(receipt, readPlain(browserReceiptPath(sessionsPath, port))) ||
+        !sameBrowser(receipt, await identify(browser, finalSession.userDataDir, { diagnostic: false }))) return false;
+    const finalObservation = await observe(browser, allowed);
+    if (JSON.stringify(finalObservation) !== previous || finalObservation.some(o => o.busy) ||
+        !sameBrowser(receipt, await processIdentity(browser), false)) return false;
+    await browser.close();
+    browser = null;
+    return true;
+  } catch { return false; }
+  finally {
+    if (browser) await browser.disconnect().catch(() => {});
+    lock?.releaseIfSafe();
   }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  run(process.argv[2], process.argv[3]).catch(() => {});
+  if (process.env.TEXTGENHUB_IDLE_CLOSE_ENABLED === '1')
+    runIdleWorker(process.argv[2], process.argv[3]).catch(() => {});
 }

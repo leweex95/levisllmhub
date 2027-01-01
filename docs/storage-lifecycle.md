@@ -31,17 +31,31 @@ include concurrent filesystem activity.
   retirement deadlines are honored even if they are later.
 - `TEXTGENHUB_IDLE_CLOSE_ENABLED=1` opts into detached idle workers.
   `TEXTGENHUB_IDLE_TIMEOUT_SECONDS` defaults to 600. Activity is recorded
-  while holding the session lock. Workers reacquire it, verify the profile
-  through Chrome's version page and check conversation and recovery evidence.
-  Focused windows, drafts, unknown tabs and uncertain requests prevent closure.
+  while holding the session lock. A detached worker observes a complete idle
+  interval, including trusted input, focus, drafts and generation. It reacquires
+  the lock and rechecks the process start time, PID, endpoint, profile and
+  recovery evidence before closing. Missing evidence prevents shutdown.
+  Only ChatGPT launches made by TextGenHub's controlled launcher with idle
+  shutdown enabled and a verified spawned PID receive a receipt. Existing
+  Chrome instances, externally launched browsers, Gemini and launches without
+  a verifiable PID are never automatically closed. A focused window or an
+  unknown tab prevents closure. Browser observation is conservative and may
+  defer shutdown indefinitely during interactive use.
 
 Retired profiles require a committed matching lifecycle journal, elapsed
-retention, isolated identity and no durable conversation references. Registry
+retention, isolated identity and no durable conversation references. The
+committed lifecycle journal must also bind the previous profile path and port.
+Older journals without that evidence require review. Additional Chrome profiles
+or declared authentication dependencies block deletion. Registry
 records remain as tombstones after deletion to preserve identity and replay
 protection. Exact model directories inside registered managed profiles may be
 removed when quiescent. Duplicate atomic writes of a completed maintenance
 journal are the only temporary files eligible for cleanup. Their contents and
 filesystem identity are checked. Unknown temporary directories remain protected.
+
+Retired profile deletion retains a token marker until the last step. A partial
+deletion can resume only with that marker and the original filesystem identity.
+A missing marker or replacement directory requires review.
 
 Destructive operations write an intent to
 `storage-maintenance-journal.json` before deletion. A subsequent apply
@@ -70,6 +84,15 @@ powershell -NoProfile -File .\tests\windows-production-qualification.ps1
 # Optional read-only inventory on the intended runner, after verifying roots
 powershell -NoProfile -File .\tests\windows-production-qualification.ps1 -StorageReadOnly
 ```
+
+For a read-only assessment of the actual runner's access handles, ownership,
+reclaimable bytes, skipped targets and blockers, run
+`poetry run textgenhub storage qualify --json`. Keep its output private.
+The assessment requests Windows access handles without deleting or writing
+targets. It checks up to 10,000 entries per target and blocks on incomplete
+permission inventories. ACL changes and sharing violations can still occur
+after assessment. The optional `-StorageReadOnly` qualification saves the
+assessment locally and fails if it reports blockers.
 
 The receipt records the commit and step outcomes under
 `%LOCALAPPDATA%\textgenhub\qualification`. Review the receipt and verify

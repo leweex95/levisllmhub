@@ -69,6 +69,20 @@ try {
         # Inventory stays local because it contains private paths.
         Invoke-QualificationStep 'storage-inspect' 'poetry' @('run','textgenhub','storage','inspect','--json') -PrivateOutput
         Invoke-QualificationStep 'storage-plan' 'poetry' @('run','textgenhub','storage','cleanup','--dry-run','--json') -PrivateOutput
+        $assessmentPath = Join-Path $run 'storage-assessment.json'
+        $assessment = & poetry run textgenhub storage qualify --json
+        if ($LASTEXITCODE -ne 0) { throw 'Read-only storage assessment failed.' }
+        $assessment | Set-Content -LiteralPath $assessmentPath -Encoding UTF8
+        $parsed = ($assessment -join "`n") | ConvertFrom-Json
+        $receipt.storageAssessment = [ordered]@{
+            ready = [bool]$parsed.qualification_ready
+            freeBytes = $parsed.disk.free_bytes
+            estimatedReclaimableBytes = $parsed.estimated_reclaimable_bytes
+            targetCount = @($parsed.targets).Count
+            skippedCount = @($parsed.skipped).Count
+            blockers = @($parsed.blockers)
+        }
+        if (!$parsed.qualification_ready) { throw 'Storage assessment has blockers. Review the private assessment.' }
     }
     if ($Live) {
         # This adds a test turn and closes only the explicitly authorized dedicated browser.
