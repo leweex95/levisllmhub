@@ -1162,104 +1162,112 @@ function cleanResponse(response) {
   return cleaned.trim();
 }
 
+// Runs in the browser. Resolve the smallest unambiguous row containing a
+// target link and its menu, including menus hidden until hover.
+export function resolveConversationRow(id, mode = 'link') {
+  const visible = el => el.isConnected && el.getClientRects().length > 0 &&
+    getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+  const conversation = a => a.origin === location.origin && a.pathname.match(/\/c\/([a-f0-9-]+)\/?$/i)?.[1];
+  const selector = 'button[data-testid="history-item-options"], button[aria-haspopup="menu"], [role="button"][aria-haspopup="menu"], button[aria-label="Conversation options"], button[aria-label="Chat options"]';
+  const links = [...document.querySelectorAll('a[href]')].filter(a => conversation(a) === id);
+  const rows = new Map();
+  let ambiguous = 0;
+  for (const link of links.filter(visible)) {
+    for (let row = link, depth = 0; row && depth < 6; row = row.parentElement, depth++) {
+      const rowLinks = [...row.querySelectorAll('a[href]')].filter(a => conversation(a));
+      if (rowLinks.some(a => conversation(a) !== id) || rowLinks.filter(a => conversation(a) === id).length > 1) break;
+      const menus = [...row.querySelectorAll(selector)];
+      if (row.matches(selector)) menus.push(row);
+      if (menus.length > 1) { ambiguous++; break; }
+      if (menus.length === 1) {
+        rows.set(row, { link, menu: menus[0] });
+        break;
+      }
+    }
+  }
+  if (mode === 'diagnostics') return {
+    matchingLinks: links.length, visibleLinks: links.filter(visible).length,
+    candidateRows: rows.size, ambiguousCandidates: ambiguous,
+    visibleMenus: [...rows.values()].filter(r => visible(r.menu)).length
+  };
+  if (ambiguous || rows.size !== 1) return null;
+  const row = [...rows.values()][0];
+  return mode === 'menu' ? (visible(row.menu) ? row.menu : null) : row.link;
+}
+
 /** Delete only the exact conversation currently open, via its history item. */
 export async function deleteConversation(page, conversationId) {
   const validId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
   if (!validId.test(conversationId)) throw new Error('Invalid conversation ID');
-  const current = new URL(page.url());
-  if (!['https://chatgpt.com', 'https://chat.openai.com'].includes(current.origin) ||
-      current.pathname !== '/c/' + conversationId) {
-    throw new Error('Refusing to delete: active conversation does not match target');
-  }
+  const assertTarget = () => {
+    const current = new URL(page.url());
+    if (!['https://chatgpt.com', 'https://chat.openai.com'].includes(current.origin) ||
+        current.pathname !== '/c/' + conversationId) {
+      throw new Error('Refusing to delete: active conversation does not match target');
+    }
+  };
+  assertTarget();
+  let step = 'sidebar';
+  const handles = [];
+  const track = h => { handles.push(h); return h; };
+  try {
+    const toggle = track(await page.evaluateHandle(() => {
+      const buttons = [...document.querySelectorAll('button')].filter(b =>
+        b.getClientRects().length > 0 &&
+        /^(open sidebar|show sidebar)$/i.test((b.getAttribute('aria-label') || b.getAttribute('title') || '').trim()));
+      return buttons.length === 1 ? buttons[0] : null;
+    }));
+    if (toggle.asElement()) await toggle.asElement().click();
 
-  // A collapsed sidebar or duplicate links (e.g. desktop and mobile layouts)
-  // must not cause us to pick an arbitrary conversation.
-  const sidebarToggle = await page.evaluateHandle(() => {
-    const buttons = [...document.querySelectorAll('button')].filter(b =>
-      b.getClientRects().length > 0 &&
-      /^(open sidebar|show sidebar)$/i.test((b.getAttribute('aria-label') || b.getAttribute('title') || '').trim()));
-    return buttons.length === 1 ? buttons[0] : null;
-  });
-  const toggle = sidebarToggle.asElement();
-  if (toggle) await toggle.click();
-  await sidebarToggle.dispose();
-
-  // Match exact URL, including project conversation URLs, then scope the menu
-  // to the nearest row containing no other conversation ID.
-  const findRow = (id, wantButton) => {
-    const visible = el => el.getClientRects().length > 0 &&
-      getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
-    const conversation = a => a.origin === location.origin && a.pathname.match(/\/c\/([a-f0-9-]+)\/?$/i)?.[1];
-    const selector = 'button[data-testid="history-item-options"], button[aria-haspopup="menu"], [role="button"][aria-haspopup="menu"], button[aria-label="Conversation options"], button[aria-label="Chat options"]';
-    const results = new Set();
-    for (const link of document.querySelectorAll('a[href]')) {
-      if (conversation(link) !== id || !visible(link)) continue;
-      for (let row = link, depth = 0; row && depth < 6; row = row.parentElement, depth++) {
-        if ([...row.querySelectorAll('a[href]')].some(a => conversation(a) && conversation(a) !== id)) break;
-        const buttons = [...row.querySelectorAll(selector)].filter(visible);
-        if (row.matches(selector) && visible(row)) buttons.push(row);
-        if (buttons.length > 1) break;
-        if (buttons.length === 1) {
-          results.add(wantButton ? buttons[0] : link);
-          break;
-        }
+    step = 'row_hover';
+    // Hover may replace the link. Only this read-only discovery/hover is retried.
+    for (let attempt = 0; ; attempt++) {
+      const link = track(await page.waitForFunction(resolveConversationRow, { timeout: 30000 }, conversationId, 'link'));
+      try {
+        await link.asElement().hover();
+        break;
+      } catch (error) {
+        if (attempt >= 2 || !/detached|not connected|not part of the document/i.test(error.message)) throw error;
       }
     }
-    return results.size === 1 ? [...results][0] : null;
-  };
-  let link;
-  try {
-    link = await page.waitForFunction(findRow, { timeout: 30000 }, conversationId, false);
-  } catch (error) {
-    // Diagnostic output contains counts and attributes only, never titles or other chat IDs.
-    const details = await page.evaluate(id => {
-      const links = [...document.querySelectorAll('a[href]')].filter(a => a.origin === location.origin && a.pathname.match(/\/c\/([a-f0-9-]+)\/?$/i)?.[1] === id);
-      return {
-        matchingLinks: links.length,
-        visibleMatchingLinks: links.filter(a => a.getClientRects().length > 0).length,
-        candidates: links.slice(0, 3).map(a => {
-          const rows = [];
-          for (let row = a, depth = 0; row && depth < 5; row = row.parentElement, depth++) {
-            const buttons = [...row.querySelectorAll('button,[role="button"]')];
-            rows.push({ tag: row.tagName, buttonCount: buttons.length,
-              menuButtons: buttons.filter(b => b.hasAttribute('aria-haspopup') || /options/i.test(b.getAttribute('data-testid') || '')).slice(0, 5).map(b => ({
-                tag: b.tagName, hasPopup: b.getAttribute('aria-haspopup'), testId: b.getAttribute('data-testid') === 'history-item-options' ? 'history-item-options' : null,
-                hasLabel: b.hasAttribute('aria-label'), visible: b.getClientRects().length > 0
-              })) });
-          }
-          return rows;
-        })
-      };
-    }, conversationId);
-    throw new Error('Exact conversation history row not found: ' + JSON.stringify(details), { cause: error });
+    step = 'menu_lookup';
+    const options = track(await page.waitForFunction(resolveConversationRow, { timeout: 10000 }, conversationId, 'menu'));
+    assertTarget();
+    step = 'menu_open';
+    await options.asElement().click();
+    step = 'delete_item_lookup';
+    const deletion = track(await page.waitForFunction(() => {
+      const items = [...document.querySelectorAll('[role="menuitem"]')].filter(el =>
+        el.getClientRects().length > 0 && /^(delete|delete chat)$/i.test(el.textContent.trim()));
+      return items.length === 1 ? items[0] : null;
+    }, { timeout: 10000 }));
+    assertTarget();
+    step = 'delete_item_click';
+    await deletion.asElement().click();
+    step = 'confirmation_lookup';
+    const confirm = track(await page.waitForFunction(() => {
+      const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')]
+        .filter(el => el.getClientRects().length > 0 && /delete/i.test(el.textContent));
+      if (dialogs.length !== 1) return null;
+      const buttons = [...dialogs[0].querySelectorAll('button')].filter(b =>
+        b.getClientRects().length > 0 && /^(delete|delete chat)$/i.test(b.textContent.trim()));
+      return buttons.length === 1 ? buttons[0] : null;
+    }, { timeout: 10000 }));
+    assertTarget();
+    step = 'confirmation_click';
+    await confirm.asElement().click();
+    step = 'removal_verification';
+    await page.waitForFunction(id =>
+      location.pathname !== '/c/' + id &&
+      ![...document.querySelectorAll('a[href]')].some(a =>
+        a.origin === location.origin && a.pathname.match(/\/c\/([a-f0-9-]+)\/?$/i)?.[1] === id),
+    { timeout: 30000 }, conversationId);
+  } catch {
+    // Never include page text, URLs, IDs or browser exception messages.
+    let counts;
+    try { counts = await page.evaluate(resolveConversationRow, conversationId, 'diagnostics'); } catch {}
+    throw new Error('Conversation deletion failed: ' + JSON.stringify({ step, ...counts }));
+  } finally {
+    await Promise.all(handles.map(h => h.dispose().catch(() => {})));
   }
-  await link.asElement().hover();
-  const options = await page.waitForFunction(findRow, { timeout: 10000 }, conversationId, true);
-  if (new URL(page.url()).pathname !== '/c/' + conversationId) throw new Error('Refusing to open menu: conversation changed');
-  await options.asElement().click();
-
-  const deletion = await page.waitForFunction(() => {
-    const items = [...document.querySelectorAll('[role="menuitem"]')].filter(el =>
-      el.getClientRects().length > 0 && /^(delete|delete chat)$/i.test(el.textContent.trim()));
-    return items.length === 1 ? items[0] : null;
-  }, { timeout: 10000 });
-  await deletion.asElement().click();
-
-  const confirm = await page.waitForFunction(() => {
-    const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"]')]
-      .filter(el => el.getClientRects().length > 0 && /delete/i.test(el.textContent));
-    if (dialogs.length !== 1) return null;
-    const buttons = [...dialogs[0].querySelectorAll('button')].filter(b =>
-      b.getClientRects().length > 0 && /^(delete|delete chat)$/i.test(b.textContent.trim()));
-    return buttons.length === 1 ? buttons[0] : null;
-  }, { timeout: 10000 });
-  if (new URL(page.url()).pathname !== '/c/' + conversationId) {
-    throw new Error('Refusing to confirm deletion: conversation changed');
-  }
-  await confirm.asElement().click();
-  await page.waitForFunction(id =>
-    location.pathname !== '/c/' + id &&
-    ![...document.querySelectorAll('a[href]')].some(a =>
-      a.origin === location.origin && a.pathname.match(/\/c\/([a-f0-9-]+)\/?$/i)?.[1] === id),
-  { timeout: 30000 }, conversationId);
 }
