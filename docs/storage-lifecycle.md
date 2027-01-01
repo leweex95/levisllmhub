@@ -137,8 +137,9 @@ intended roots. Repository settings require administrative access to inspect.
 ## Windows debug-port remediation
 
 Use PowerShell 7.2+ on Windows. Stop all TextGenHub clients and managed browsers
-first. The utility conservatively rejects any running Node, Python or Chrome
-process. It does not stop processes or alter recovery records.
+first. The utility checks profile paths, command lines, ancestry and debug
+listeners. Unrelated executable names alone do not block it. It does not stop
+processes or alter recovery records.
 
 ```powershell
 $tool = '.\scripts\Repair-TextGenHubDebugPorts.ps1'
@@ -176,10 +177,12 @@ Run the read-only classifier first:
 ```
 
 Optionally add `-ReviewManifestOutput 'C:\private\review.json'` to create a
-new hash-bound manifest of locally terminal, unreferenced reconciled archives.
+new hash-bound manifest of validated, unreferenced historical archives.
 Review the report and independently verify disposition before supplying this
-manifest as `-ReviewedEvidence`. Persistent and inconclusive archives remain
-blocked. Local terminal state does not establish remote response delivery.
+manifest as `-ReviewedEvidence`. Only archives for affected ports need review.
+Live locks, malformed affected evidence and referenced owners block migration.
+Historical inconclusive outcomes remain uncertain and never authorize replay.
 Process diagnostics expose PID, executable and command-line classification.
-CIM cannot establish actual file-handle access, so unknown access blocks
+CIM indicates resource use from paths and ancestry and cannot prove file-handle
+access. Ambiguous debug listeners or inaccessible candidate command lines block
 apply. Stop clients before migration.

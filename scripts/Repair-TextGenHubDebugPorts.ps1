@@ -28,7 +28,7 @@ function Read-Registry([string] $p) {
 }
  . (Join-Path $PSScriptRoot 'DebugPortEvidence.ps1')
 if ($Mode -eq 'Classify') {
-    $records = Get-PortEvidence $dir
+    $records = @(Get-PortEvidence $dir)
     $counts = @{}
     foreach ($record in $records) { $counts[$record.category] = 1 + [int]$counts[$record.category] }
     $eligible = @{}
@@ -45,7 +45,9 @@ if ($Mode -eq 'Classify') {
             $stream.Write($bytes,0,$bytes.Length)
         } finally { $stream.Dispose() }
     }
-    @{ mode='Classify'; counts=$counts; evidence=$records; processes=(Get-PortProcesses $dir) } | ConvertTo-Json -Depth 10
+    $classifyRoot = Read-Registry $path
+    $classifyProfiles = @($classifyRoot['sessions'].AsArray() | ForEach-Object { if ($_['userDataDir']) { [string]$_['userDataDir'] } })
+    @{ mode='Classify'; counts=$counts; evidence=$records; processes=@(Get-PortProcesses $dir $classifyProfiles) } | ConvertTo-Json -Depth 10
     return
 }
 $hash = Hash-File $path
@@ -110,29 +112,37 @@ foreach ($name in @('conversations.json','gemini-conversations.json')) {
         }
     }
 }
-# Never archive, reinterpret or remove recovery evidence.
-$evidence = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object {
-    $_.Name -match '(?i)lock|journal|recovery|lifecycle|maintenance'
-} | Select-Object -ExpandProperty Name)
-$blockers = @()
+# Historical archives remain untouched. Only live dependencies on the ports
+# being moved or assigned block this migration.
+$affectedPorts = @(9222,9223,9231,9232,9233)
+$classified = @(Get-PortEvidence $dir)
 $review = @{}
 if ($ReviewedEvidence) {
     Assert-PlainPath $ReviewedEvidence
     $review = Get-Content -LiteralPath $ReviewedEvidence -Raw | ConvertFrom-Json -AsHashtable
+    if ($review -isnot [System.Collections.IDictionary]) { throw 'Invalid review manifest.' }
 }
-$classified = Get-PortEvidence $dir
+$blockers = @()
+$evidenceHashes = @{}
 foreach ($record in $classified) {
-    if ($record.category -ne 'safe-to-acknowledge historical archive' -or
-        !$review.ContainsKey($record.name) -or $review[$record.name] -ne $record.sha256) {
-        $blockers += 'Unresolved or unreviewed recovery evidence.'
+    $file = Join-Path $dir $record.name
+    if ($record.sha256) { $evidenceHashes[$record.name] = $record.sha256 }
+    else { $evidenceHashes[$record.name] = Hash-File $file }
+    if ($null -ne $record.port -and $record.port -notin $affectedPorts) { continue }
+    if ($record.category -ne 'safe-to-acknowledge historical archive') {
+        $blockers += "Recovery dependency: $($record.name) ($($record.category))."
+    } elseif (!$review.Contains($record.name) -or $review[$record.name] -ne $record.sha256) {
+        $blockers += "Review required: $($record.name)."
     }
 }
 if (!$ClientsStopped) { $blockers += 'Client shutdown not confirmed.' }
-$processes = Get-PortProcesses $dir
-if ($processes.Count) { $blockers += 'Potential client processes require review.' }
+$profiles = @($all | ForEach-Object { if ($_['userDataDir']) { [string]$_['userDataDir'] } })
+$processes = @(Get-PortProcesses $dir $profiles $affectedPorts)
+if (@($processes | Where-Object blocks).Count) { $blockers += 'TextGenHub clients or ambiguous debug endpoints require shutdown.' }
 $ports = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object State -eq Listen | Select-Object -ExpandProperty LocalPort)
 if (@($plan | Where-Object { $ports -contains $_.to }).Count) { $blockers += 'Target port has a listener.' }
-$result = @{ mode=$Mode; registryHash=$hash; plan=$plan; blockers=@($blockers | Select-Object -Unique); evidence=$classified; processes=$processes }
+$result = @{ mode=$Mode; registryHash=$hash; plan=$plan; blockers=@($blockers | Select-Object -Unique)
+    evidence=$classified; processes=$processes }
 if ($Mode -eq 'DryRun') { $result | ConvertTo-Json -Depth 8; return }
 if (!$ExpectedHash -or $ExpectedHash -ne $hash) { throw 'Supply the current dry-run hash.' }
 if ($blockers.Count) { throw ($blockers -join ' ') }
@@ -183,9 +193,9 @@ try {
                 ConvertTo-Json | Set-Content -LiteralPath $manifest -Encoding utf8
         }
         if ((Hash-File $path) -ne $hash) { throw 'Registry changed before replacement.' }
-        if (@(Get-CimInstance Win32_Process | Where-Object {
-            $_.Name -match '^(node|chrome|chromium|python|pythonw|textgenhub)\.exe$'
-        }).Count) { throw 'Client process started during migration.' }
+        if (@(Get-PortProcesses $dir $profiles $affectedPorts | Where-Object blocks).Count) {
+            throw 'TextGenHub client or ambiguous endpoint appeared during migration.'
+        }
         foreach ($file in $bindingHashes.Keys) {
             if ((Hash-File $file) -ne $bindingHashes[$file]) { throw 'Conversation registry changed.' }
         }
@@ -195,14 +205,13 @@ try {
                 throw 'Conversation registry appeared during migration.'
             }
         }
-        $newEvidence = @(Get-ChildItem -LiteralPath $dir -Force | Where-Object {
-            $_.FullName -ne $marker -and $_.Name -match '(?i)lock|journal|recovery|lifecycle|maintenance'
-        } | Select-Object -ExpandProperty Name)
-        if (($evidence | Sort-Object) -join '|' -ne ($newEvidence | Sort-Object) -join '|') {
-            throw 'Recovery inventory changed.'
-        }
-        foreach ($name in $evidence) {
-            if ((Hash-File (Join-Path $dir $name)) -ne $review[$name]) { throw 'Archive changed.' }
+        $newEvidence = @(Get-PortEvidence $dir | Where-Object { $_.name -ne [IO.Path]::GetFileName($marker) })
+        if ($newEvidence.Count -ne $evidenceHashes.Count) { throw 'Recovery inventory changed.' }
+        foreach ($record in $newEvidence) {
+            if (!$evidenceHashes.ContainsKey($record.name) -or
+                (Hash-File (Join-Path $dir $record.name)) -ne $evidenceHashes[$record.name]) { throw 'Archive changed.' }
+            $previous = $classified | Where-Object name -eq $record.name
+            if ($record.category -ne $previous.category) { throw 'Recovery dependency changed.' }
         }
         $listeners = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object State -eq Listen | Select-Object -ExpandProperty LocalPort)
         if (@($plan | Where-Object { $listeners -contains $_.to }).Count) { throw 'Target listener appeared.' }
