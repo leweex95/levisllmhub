@@ -7,6 +7,7 @@
 
 const puppeteer = require('puppeteer-extra');
 const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+const { applyBrowserStoragePolicy } = require('./browser-storage-policy.cjs');
 function createMinimalLogger(debugEnabled) {
   return {
     info: (...args) => {
@@ -43,6 +44,7 @@ class BrowserManager {
     this.browser = null;
     this.page = null;
     this.isInitialized = false;
+    this.storageLock = null;
 
     // Default browser configuration
     // Note: spread options FIRST, then explicitly set headless to ensure it's not overwritten
@@ -78,6 +80,21 @@ class BrowserManager {
       this.logger.debug('Browser already initialized');
       return;
     }
+    const path = require('path');
+    const localAppData = process.env.LOCALAPPDATA ||
+      path.join(process.env.USERPROFILE || require('os').homedir(), 'AppData', 'Local');
+    const home = process.env.HOME || require('os').homedir();
+    const sessionsFile = process.env.TEXTGENHUB_SESSIONS_FILE
+      ? path.resolve(process.env.TEXTGENHUB_SESSIONS_FILE)
+      : process.platform === 'win32'
+        ? path.join(localAppData, 'textgenhub', 'sessions.json')
+        : path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'textgenhub', 'sessions.json');
+    require('fs').mkdirSync(path.dirname(sessionsFile), { recursive: true });
+    const { acquireAttemptLockWhenAvailable, storageOperationLockPath } =
+      await import('../webui/chatgpt/lib/attempt-lock.js');
+    this.storageLock = await acquireAttemptLockWhenAvailable(
+      storageOperationLockPath(sessionsFile)
+    );
 
     // Configure additional browser arguments for better stability
     const browserArgs = [
@@ -148,6 +165,8 @@ class BrowserManager {
         '--start-maximized'
       );
     }
+
+    const managedBrowserArgs = applyBrowserStoragePolicy(browserArgs);
 
     // Check if Chrome is available
     let executablePath = null;
@@ -229,7 +248,7 @@ class BrowserManager {
         const launchOptions = {
           headless: this.config.headless ? 'new' : false,
           defaultViewport: this.config.headless ? this.config.viewport : null, // Only set viewport in headless mode
-          args: browserArgs,
+          args: managedBrowserArgs,
           ignoreDefaultArgs: ['--enable-automation'],
         };
 
@@ -269,14 +288,14 @@ class BrowserManager {
           // Fallback to minimal launch options
           const minimalOptions = {
             headless: this.config.headless,
-            args: [
+            args: applyBrowserStoragePolicy([
               '--no-sandbox',
               '--disable-setuid-sandbox',
               '--disable-dev-shm-usage',
               // '--disable-gpu',
               // '--disable-web-security',
               // '--disable-features=VizDisplayCompositor',
-            ],
+            ]),
             ignoreDefaultArgs: ['--enable-automation'],
           };
 
@@ -318,6 +337,10 @@ class BrowserManager {
   this.logger.info('Browser initialized successfully');
     } catch (error) {
   this.logger.error('Failed to initialize browser', { error: error.message });
+      if (!this.browser && this.storageLock) {
+        this.storageLock.releaseIfSafe();
+        this.storageLock = null;
+      }
       throw new Error(`Browser initialization failed: ${error.message}`);
     }
   }
@@ -837,38 +860,10 @@ class BrowserManager {
    * Clean up Puppeteer cache folders inside userDataDir with retry
    */
   async cleanupCache() {
-    if (!this.config.userDataDir) return;
-
-    const fs = require('fs');
-    const path = require('path');
-
-    const cacheFolders = ['Code Cache', 'Cache', 'DawnGraphiteCache'];
-
-    const delay = (ms) => new Promise((res) => setTimeout(res, ms));
-
-    for (const folder of cacheFolders) {
-      const folderPath = path.join(this.config.userDataDir, 'Default', folder);
-      if (!fs.existsSync(folderPath)) continue;
-
-      let attempts = 0;
-      const maxAttempts = 5;
-
-      while (attempts < maxAttempts) {
-        try {
-          fs.rmSync(folderPath, { recursive: true, force: true });
-          console.info(`Deleted cache folder: ${folderPath}`);
-          break;
-        } catch (error) {
-          attempts++;
-          if (attempts < maxAttempts) {
-            console.warn(`Retry ${attempts} failed for ${folderPath}, retrying in 1s...`);
-            await delay(1000);
-          } else {
-            console.warn(`Failed to delete cache folder after ${attempts} attempts: ${folderPath}`, { error: error.message });
-          }
-        }
-      }
-    }
+    // Persistent profiles are never recursively scanned or cleaned in a
+    // generation request. Chrome launch flags enforce the configured budget;
+    // explicit offline maintenance is handled by `textgenhub storage cleanup`.
+    return { deferred: true };
   }
 
   /**
@@ -942,9 +937,16 @@ class BrowserManager {
         this.page = null;
         this.isInitialized = false;
   this.logger.info('Browser closed successfully');
+        if (this.storageLock) {
+          this.storageLock.releaseIfSafe();
+          this.storageLock = null;
+        }
       } catch (error) {
   this.logger.error('Error closing browser', { error: error.message });
       }
+    } else if (this.storageLock) {
+      this.storageLock.releaseIfSafe();
+      this.storageLock = null;
     }
   }
 

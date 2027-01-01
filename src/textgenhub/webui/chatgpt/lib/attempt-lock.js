@@ -73,6 +73,40 @@ function localProcessIdentity() {
   return cachedLocalProcessIdentity;
 }
 
+export function storageMaintenanceLockPath(lockPath) {
+  return path.join(path.dirname(lockPath), '.textgenhub-storage-maintenance.lock');
+}
+
+export function storageOperationLockPath(sessionsPath) {
+  return `${sessionsPath}.storage-operation.${process.pid}.${randomUUID()}.lock`;
+}
+
+function assertStorageNotMaintaining(lockPath) {
+  if (path.basename(lockPath) === '.textgenhub-storage-maintenance.lock') return;
+  try {
+    fs.lstatSync(storageMaintenanceLockPath(lockPath));
+    const error = new Error('TextGenHub storage maintenance is in progress');
+    error.code = 'TEXTGENHUB_STORAGE_MAINTENANCE';
+    throw error;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+export async function acquireAttemptLockWhenAvailable(lockPath, {
+  timeout = 120000, pollMs = 100
+} = {}) {
+  const deadline = Date.now() + timeout;
+  while (true) {
+    try {
+      return acquireAttemptLock(lockPath);
+    } catch (error) {
+      if (error.code !== 'TEXTGENHUB_STORAGE_MAINTENANCE' || Date.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, pollMs));
+    }
+  }
+}
+
 function ownerState(evidence, processInspector = inspectProcessIdentity) {
   let identity;
   try { identity = processInspector(evidence.last.pid); } catch { return 'unknown'; }
@@ -99,6 +133,7 @@ function quickOwnerState(pid) {
 // never proof that an interrupted remote operation completed. No automatic
 // lock takeover or browser navigation is allowed.
 export function acquireAttemptLock(lockPath) {
+  assertStorageNotMaintaining(lockPath);
   let fd;
   try { fd = fs.openSync(lockPath, 'wx', 0o600); }
   catch (error) {
@@ -163,6 +198,12 @@ export function acquireAttemptLock(lockPath) {
   const releaseIfSafe = () => release(false);
   const releaseAfterCleanup = () => release(true);
   try { mark('acquired'); } catch (error) { try {fs.closeSync(fd);} catch {} throw error; }
+  try {
+    assertStorageNotMaintaining(lockPath);
+  } catch (error) {
+    release(false);
+    throw error;
+  }
   return {owner,mark,releaseIfSafe,releaseAfterCleanup};
 }
 

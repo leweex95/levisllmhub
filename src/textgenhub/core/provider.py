@@ -6,6 +6,7 @@ import json
 import subprocess
 import warnings
 from .. import _ensure_node_deps
+from ..storage import track_generation
 from ..utils.scrape_response import extract_response_json
 
 
@@ -61,6 +62,7 @@ class SimpleProvider:
         self.cli_script = script_dir / cli_script
         self.node_path = "node"
 
+    @track_generation()
     def ask(
         self,
         prompt: str | None,

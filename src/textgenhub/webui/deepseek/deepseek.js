@@ -622,9 +622,7 @@ import BaseLLMProvider from '../../core/base-provider.js';class DeepSeekProvider
    */
   async cleanup() {
     try {
-      if (this.browserManager && this.browserManager.browser) {
-        await this.browserManager.browser.close();
-      }
+      if (this.browserManager) await this.browserManager.close();
     } catch (error) {
       this.logger.error('Error during cleanup:', error);
     }

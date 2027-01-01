@@ -1,0 +1,114 @@
+name: Windows Storage Maintenance
+
+on:
+  schedule:
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Storage operation (scheduled runs are always audit-only)"
+        required: true
+        default: inspect
+        type: choice
+        options:
+          - inspect
+          - cleanup-dry-run
+          - cleanup-apply
+
+permissions:
+  contents: read
+
+concurrency:
+  group: textgenhub-windows-storage-maintenance
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: github.event_name == 'schedule' || inputs.operation == 'inspect'
+    runs-on: [self-hosted, windows]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.13"
+      - name: Prepare isolated storage CLI
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID"
+          python -m venv $venv
+          & (Join-Path $venv 'Scripts\python.exe') -m pip install --disable-pip-version-check -e $env:GITHUB_WORKSPACE
+      - name: Read-only storage inspection
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID"
+          $python = Join-Path $venv 'Scripts\python.exe'
+          & $python -m textgenhub.cli storage inspect
+      - name: Remove workflow virtual environment
+        if: always()
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID"
+          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+
+  dry-run:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'cleanup-dry-run'
+    runs-on: [self-hosted, windows]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.13"
+      - name: Prepare isolated storage CLI
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID"
+          python -m venv $venv
+          & (Join-Path $venv 'Scripts\python.exe') -m pip install --disable-pip-version-check -e $env:GITHUB_WORKSPACE
+      - name: Plan cache-only cleanup without changes
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID"
+          $python = Join-Path $venv 'Scripts\python.exe'
+          & $python -m textgenhub.cli storage cleanup --dry-run
+      - name: Remove workflow virtual environment
+        if: always()
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID"
+          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+
+  apply:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'cleanup-apply'
+    runs-on: [self-hosted, windows]
+    environment: storage-maintenance-approval
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.13"
+      - name: Prepare isolated storage CLI
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID"
+          python -m venv $venv
+          & (Join-Path $venv 'Scripts\python.exe') -m pip install --disable-pip-version-check -e $env:GITHUB_WORKSPACE
+      - name: Require explicit repository opt-in
+        shell: pwsh
+        env:
+          APPLY_ENABLED: ${{ vars.TEXTGENHUB_STORAGE_APPLY_ENABLED }}
+        run: |
+          if ($env:APPLY_ENABLED -ne 'true') {
+            throw 'Apply is disabled. Set TEXTGENHUB_STORAGE_APPLY_ENABLED=true only after reviewing the storage policy and configuring environment reviewers.'
+          }
+      - name: Apply eligible cache-only cleanup
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID"
+          $python = Join-Path $venv 'Scripts\python.exe'
+          & $python -m textgenhub.cli storage cleanup --apply
+      - name: Remove workflow virtual environment
+        if: always()
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID"
+          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }

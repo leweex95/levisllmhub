@@ -1,10 +1,13 @@
 import { composerSelectors, replaceComposerText } from './composer.js';
+import fs from 'node:fs';
+import path from 'node:path';
 import { runBrowserOperation } from './browser-operation.js';
 import puppeteer from 'puppeteer';
 import { NoPageError, LoginRequiredError, SessionInvalidError, ScrapeError, SubmissionUncertainError, ResponseTimeoutError } from './errors.js';
 import { globalLogger } from './logger.js';
 import { clickPersistentSubmit } from './persistent-submit.js';
 import { managedPage, isChatPage } from './managed-page.js';
+import browserStoragePolicy from '../../../core/browser-storage-policy.cjs';
 
 const CHATGPT_URL = 'https://chatgpt.com';
 const AUTH_API = '/api/auth/session';
@@ -85,13 +88,15 @@ export async function launchControlledChromium({
   // Use persistent profile directory for session persistence
   const defaultUserDataDir = process.env.CHATGPT_PROFILE ||
     (process.platform === 'win32'
-      ? 'C:\\Users\\' + (process.env.USERNAME || 'Default') + '\\AppData\\Local\\chromium-chatgpt-sessions'
+      ? path.join(process.env.LOCALAPPDATA ||
+        path.join('C:\\Users', process.env.USERNAME || 'Default', 'AppData', 'Local'),
+      'chromium-chatgpt-sessions')
       : (process.env.HOME || '/tmp') + '/.config/chromium-chatgpt-sessions'
     );
 
   const actualUserDataDir = userDataDir || defaultUserDataDir;
   try {
-    const args = [
+    const args = browserStoragePolicy.applyBrowserStoragePolicy([
       `--remote-debugging-port=${debugPort}`,
       '--disable-background-timer-throttling',
       '--disable-backgrounding-occluded-windows',
@@ -102,7 +107,7 @@ export async function launchControlledChromium({
       '--disable-features=VizDisplayCompositor',
       '--window-size=1200,800',
       '--window-position=100,900'  // Initial position, will be adjusted by JS
-    ];
+    ]);
 
     if (actualUserDataDir) {
       args.push(`--user-data-dir=${actualUserDataDir}`);
@@ -271,18 +276,32 @@ export async function ensureLoggedIn(page) {
 
 export async function oneShotLoginFlow(userDataDir) {
   let browser;
+  let browserClosed = false;
+  const sessionsFile = process.env.TEXTGENHUB_SESSIONS_FILE
+    ? path.resolve(process.env.TEXTGENHUB_SESSIONS_FILE)
+      : process.platform === 'win32'
+        ? path.join(process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || 'C:\\Users\\Default', 'AppData', 'Local'),
+          'textgenhub', 'sessions.json')
+      : path.join(process.env.XDG_DATA_HOME || path.join(process.env.HOME || '/tmp', '.local', 'share'),
+        'textgenhub', 'sessions.json');
+  fs.mkdirSync(path.dirname(sessionsFile), { recursive: true });
+  const { acquireAttemptLockWhenAvailable, storageOperationLockPath } =
+    await import('./attempt-lock.js');
+  const storageLock = await acquireAttemptLockWhenAvailable(
+    storageOperationLockPath(sessionsFile)
+  );
   try {
     globalLogger.info('Starting one-shot login flow', { userDataDir });
 
     browser = await puppeteer.launch({
       headless: false,
       userDataDir,
-      args: [
+      args: browserStoragePolicy.applyBrowserStoragePolicy([
         '--remote-debugging-port=9222',
         '--disable-background-timer-throttling',
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding'
-      ]
+      ])
     });
 
     const page = await managedPage(browser);
@@ -308,7 +327,9 @@ export async function oneShotLoginFlow(userDataDir) {
   } finally {
     if (browser) {
       await browser.close();
+      browserClosed = true;
     }
+    if (!browser || browserClosed) storageLock.releaseIfSafe();
   }
 }
 

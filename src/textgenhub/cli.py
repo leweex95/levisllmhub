@@ -19,9 +19,10 @@ def _get_default_chatgpt_user_data_dir() -> str:
         return env_profile
 
     if os.name == "nt":
-        user_profile = os.environ.get("USERPROFILE")
-        if user_profile:
-            return str(Path(user_profile) / "AppData" / "Local" / "chromium-chatgpt-sessions")
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if not local_app_data:
+            local_app_data = str(Path(os.environ.get("USERPROFILE") or Path.home()) / "AppData" / "Local")
+        return str(Path(local_app_data) / "chromium-chatgpt-sessions")
 
     home = os.environ.get("HOME") or str(Path.home())
     return str(Path(home) / ".config" / "chromium-chatgpt-sessions")
@@ -29,9 +30,10 @@ def _get_default_chatgpt_user_data_dir() -> str:
 
 def _get_central_sessions_dir() -> str:
     if os.name == "nt":
-        user_profile = os.environ.get("USERPROFILE")
-        if user_profile:
-            return str(Path(user_profile) / "AppData" / "Local" / "chromium-chatgpt-sessions")
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if not local_app_data:
+            local_app_data = str(Path(os.environ.get("USERPROFILE") or Path.home()) / "AppData" / "Local")
+        return str(Path(local_app_data) / "chromium-chatgpt-sessions")
 
     home = os.environ.get("HOME") or str(Path.home())
     return str(Path(home) / ".config" / "chromium-chatgpt-sessions")
@@ -323,6 +325,16 @@ def main():
     init_parser = sessions_subparsers.add_parser("init", help="Create a new session (opens browser for login)")
     init_parser.add_argument("--index", type=int, help="Specific session index to create or regenerate")
 
+    storage_parser = subparsers.add_parser("storage", help="Inspect and safely maintain TextGenHub storage")
+    storage_subparsers = storage_parser.add_subparsers(dest="action", required=True)
+    storage_inspect = storage_subparsers.add_parser("inspect", help="Read-only storage inventory")
+    storage_inspect.add_argument("--json", action="store_true", help="Print structured ownership and eligibility data")
+    storage_cleanup = storage_subparsers.add_parser("cleanup", help="Plan or apply cache-only cleanup")
+    cleanup_mode = storage_cleanup.add_mutually_exclusive_group(required=True)
+    cleanup_mode.add_argument("--dry-run", action="store_true", help="Report eligible cache cleanup without changes")
+    cleanup_mode.add_argument("--apply", action="store_true", help="Apply eligible cache cleanup after quiescence checks")
+    storage_cleanup.add_argument("--json", action="store_true", help="Print structured ownership and eligibility data")
+
     conversation_parser = subparsers.add_parser("conversation", help="Manage persistent, explicitly addressed ChatGPT conversations")
     conversation_subparsers = conversation_parser.add_subparsers(dest="conversation_action", required=True)
     for action in ("list", "health"):
@@ -431,6 +443,25 @@ def main():
 
     try:
         timestamp = datetime.now().isoformat()
+
+        if args.provider == "storage":
+            from textgenhub.storage import cleanup_storage, format_summary, inspect_storage
+
+            if args.action == "inspect":
+                report = inspect_storage()
+            else:
+                report = cleanup_storage(apply=args.apply)
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+            else:
+                print(format_summary(report))
+                if report.get("apply_blocked_reasons"):
+                    print("Cleanup not applied: " + ", ".join(report["apply_blocked_reasons"]))
+                elif report.get("cleanup_result"):
+                    print(json.dumps(report["cleanup_result"], sort_keys=True))
+            if args.action == "cleanup" and args.apply and not report.get("applied"):
+                sys.exit(2)
+            sys.exit(0)
 
         if args.provider == "sessions":
             sessions_path = _get_sessions_file_path()

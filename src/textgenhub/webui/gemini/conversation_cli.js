@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { tabId, managedPages, closeObsolete, closeLegacy } from './managed-tabs.js';
 import { sessionsPath, selectSession } from './sessions.js';
 import { geminiId, geminiHome, readGeminiDom } from './conversation-dom.js';
-import { acquireAttemptLock, inspectAttemptLock, reconcileAttemptLock, reconcilePersistentLock,
+import { acquireAttemptLock, acquireAttemptLockWhenAvailable, inspectAttemptLock, reconcileAttemptLock, reconcilePersistentLock,
   reconcileRegisteredPersistentLock } from '../chatgpt/lib/attempt-lock.js';
 import { accountIdentity, restrictionFor, recordRestriction } from '../chatgpt/lib/account-restrictions.js';
 import { registeredBrowserOwners } from '../chatgpt/lib/provider-lock-owners.js';
@@ -34,7 +34,7 @@ async function lock(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const deadline = Date.now() + 120000;
   while (true) {
-    try { return acquireAttemptLock(file); }
+      try { return await acquireAttemptLockWhenAvailable(file, { timeout: Math.max(100, deadline - Date.now()) }); }
     catch (error) {
       if (!fs.existsSync(file)) throw error;
       const evidence = inspectAttemptLock(file);
@@ -57,7 +57,7 @@ function lookup(registry, handle) {
 function workerOwnsBrowser(item, request) {
   if (!request.workerPid || !request.lockOwner) return false;
   try {
-    const session = selectSession(JSON.parse(fs.readFileSync(sessionFile, 'utf8')), item.session);
+    const session = selectSession(JSON.parse(fs.readFileSync(sessionFile, 'utf8')), item.session, item.sessionId || null);
     const file = sessionFile + '.' + session.debugPort + '.lock';
     const evidence = inspectAttemptLock(file);
     if (evidence.state !== 'owner_active_or_unknown' ||
@@ -179,9 +179,9 @@ async function main() {
       browser = await connect(session);
       await verifyProfile(browser, session);
       state = await transaction(r => r);
-      const closed = await closeObsolete(browser, state.managedTabs || {}, state.conversations, session.index);
+      const closed = await closeObsolete(browser, state.managedTabs || {}, state.conversations, session);
       if (Object.hasOwn(opts, 'include-legacy'))
-        closed.push(...await closeLegacy(browser, state.managedTabs || {}, state.conversations, session.index, readGeminiDom));
+        closed.push(...await closeLegacy(browser, state.managedTabs || {}, state.conversations, session, readGeminiDom));
       if (closed.length) await transaction(r => { for (const id of closed) delete r.managedTabs?.[id]; write(r); });
       return { closed: new Set(closed).size };
     } finally {
@@ -214,9 +214,10 @@ async function main() {
     const defaultSession = fs.existsSync(sessionFile)
       ? (() => { const data = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
         return data.metadata?.last_active_session_index ?? data.default_session ?? data.sessions?.[0]?.index ?? 0; })() : 0;
-    const session = Number(opts.session ?? defaultSession);
-    if (!Number.isSafeInteger(session) || session < 0) throw fail('failed', 'invalid_session');
-    const id = command === 'attach' ? geminiId(opts.url || opts.id) : null;
+      const session = Number(opts.session ?? defaultSession);
+      if (!Number.isSafeInteger(session) || session < 0) throw fail('failed', 'invalid_session');
+      const selectedSession = selectSession(JSON.parse(fs.readFileSync(sessionFile, 'utf8')), session);
+      const id = command === 'attach' ? geminiId(opts.url || opts.id) : null;
     if (command === 'attach' && !id) throw fail('failed', 'invalid_gemini_id');
     return transaction(r => {
       const existing = id && Object.values(r.conversations).find(c => c.conversationId === id);
@@ -225,7 +226,7 @@ async function main() {
         return { handle: existing.handle, conversationId: id, session: existing.session };
       }
       const handle = randomUUID();
-      r.conversations[handle] = { handle, session, conversationId: id, connected: true,
+      r.conversations[handle] = { handle, session, sessionId: selectedSession.id, conversationId: id, connected: true,
         conversationUrl: command === 'attach' && (opts.url || opts.id)?.startsWith('https://') ? opts.url || opts.id : null,
         requests: {} };
       write(r);
@@ -279,7 +280,7 @@ async function main() {
       if (req.state === 'failed') return { handle, requestId: id, state: 'failed' };
       if (!item.conversationId) return { handle, requestId: id, state: 'submission_outcome_uncertain', reason: 'conversation_identity_unknown' };
     }
-    session = selectSession(JSON.parse(fs.readFileSync(sessionFile, 'utf8')), item.session);
+    session = selectSession(JSON.parse(fs.readFileSync(sessionFile, 'utf8')), item.session, item.sessionId || null);
     if (command === 'submit') {
       const restriction = await transaction(r => restrictionFor(r, accountIdentity(session)));
       if (restriction) throw fail(restriction.state, 'account_restriction');
@@ -296,7 +297,7 @@ async function main() {
     await verifyProfile(browser, session);
     // Browser lock is held here, including while a submission is generating.
     const tabState = await transaction(r => ({ tabs: r.managedTabs || {}, conversations: r.conversations }));
-    const closed = await closeObsolete(browser, tabState.tabs, tabState.conversations, item.session);
+    const closed = await closeObsolete(browser, tabState.tabs, tabState.conversations, session);
     if (closed.length) await transaction(r => { for (const id of closed) delete r.managedTabs?.[id]; write(r); });
     const reusable = command === 'submit' ? [] : (await managedPages(browser, tabState.tabs))
       .filter(tab => tab.handle === handle);
@@ -312,7 +313,7 @@ async function main() {
       const target = await tabId(page);
       await transaction(r => {
         r.managedTabs ||= {};
-        r.managedTabs[target] = { handle, session: item.session };
+        r.managedTabs[target] = { handle, session: item.session, sessionId: session.id };
         write(r);
       });
     }

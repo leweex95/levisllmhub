@@ -17,7 +17,8 @@ export function readConversationScope(file) {
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   const scope = JSON.parse(raw);
   if (!scope || !Number.isSafeInteger(scope.sessionIndex) || scope.sessionIndex < 0 ||
-      typeof scope.conversationId !== 'string' || !ID.test(scope.conversationId)) {
+      typeof scope.conversationId !== 'string' || !ID.test(scope.conversationId) ||
+      (scope.sessionId !== undefined && (typeof scope.sessionId !== 'string' || !scope.sessionId))) {
     throw new Error('Invalid conversation scope');
   }
   return scope;

@@ -4,8 +4,10 @@ Ollama provider - locally-hosted LLM via Ollama REST API.
 import os
 import argparse
 import requests
+from ...storage import track_generation
 
 
+@track_generation("ollama")
 def ask(
     prompt: str,
     model: str | None = None,

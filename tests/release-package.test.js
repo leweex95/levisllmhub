@@ -23,6 +23,8 @@ describe('release package', function () {
         const files = new Set(pack.files.map(file => file.path));
         assert(![...files].some(name => name.includes('/node_modules/')), 'nested dependencies must not be packed');
         for (const name of ['index.js', 'src/textgenhub/package.json', 'src/textgenhub/core/browser-manager.cjs',
+            'src/textgenhub/core/browser-storage-policy.cjs',
+            'src/textgenhub/webui/chatgpt/lib/session-lifecycle.js',
             'src/textgenhub/webui/gemini/conversation_cli.js', 'src/textgenhub/webui/gemini/conversation.cjs',
             'src/textgenhub/webui/gemini/conversation-dom.js', 'src/textgenhub/webui/gemini/sessions.js',
             'src/textgenhub/webui/chatgpt/lib/provider-lock-owners.js',
