@@ -13,8 +13,8 @@ try {
     )
     $file = Join-Path $root 'sessions.json'
     @{sessions=$rows; metadata=@{}} | ConvertTo-Json -Depth 10 | Set-Content $file
-    @{} | ConvertTo-Json | Set-Content (Join-Path $root 'conversations.json')
-    @{} | ConvertTo-Json | Set-Content (Join-Path $root 'gemini-conversations.json')
+    @{conversations=@{}; managedTabs=@{}} | ConvertTo-Json | Set-Content (Join-Path $root 'conversations.json')
+    @{conversations=@{}; managedTabs=@{}} | ConvertTo-Json | Set-Content (Join-Path $root 'gemini-conversations.json')
     $before = (Get-FileHash $file).Hash
     $owner = '12345678-1234-1234-1234-123456789abc'
     function New-Journal([string] $Id, [string[]] $Phases) {
@@ -96,7 +96,7 @@ try {
     if (@($records | Where-Object category -eq 'unresolved recovery dependency').Count -ne 4) {
         throw 'Registered owner dependency missed.'
     }
-    '{}' | Set-Content (Join-Path $root 'gemini-conversations.json')
+    '{"conversations":{},"managedTabs":{}}' | Set-Content (Join-Path $root 'gemini-conversations.json')
     $bad = "sessions.json.9222.lock.reconciled.$owner.json"
     Write-Archive $bad @{schema_version=1; owner=$owner; journal=@(@{owner=$owner;phase='finished'})}
     if (@(Get-PortEvidence $root | Where-Object category -eq 'malformed evidence').Count -ne 1) {
