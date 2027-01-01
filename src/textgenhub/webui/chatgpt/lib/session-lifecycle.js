@@ -9,7 +9,7 @@ import {
   storageOperationLockPath,
 } from './attempt-lock.js';
 
-const RETENTION_DAYS = 30;
+const RETENTION_DAYS = 7;
 
 function assertNoLinks(target) {
   const absolute = path.resolve(target);

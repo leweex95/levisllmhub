@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { randomUUID, createHash } from 'node:crypto';
 
 export const SESSION_LOCK_IDLE_MS = 60 * 60 * 1000;
@@ -132,7 +133,7 @@ function quickOwnerState(pid) {
 // Content-free, append-only evidence. A missing, partial or legacy record is
 // never proof that an interrupted remote operation completed. No automatic
 // lock takeover or browser navigation is allowed.
-export function acquireAttemptLock(lockPath) {
+export function acquireAttemptLock(lockPath, { idleMaintenance = false } = {}) {
   assertStorageNotMaintaining(lockPath);
   let fd;
   try { fd = fs.openSync(lockPath, 'wx', 0o600); }
@@ -191,7 +192,31 @@ export function acquireAttemptLock(lockPath) {
           fs.fsyncSync(archiveFd);
         } finally { fs.closeSync(archiveFd); }
       }
+      // Publish activity while still holding the same session lock.
+      const sessionLock = /^(.*\.json)\.(\d+)\.lock$/.exec(lockPath);
+      let schedule = false;
+      if (!idleMaintenance && sessionLock && process.env.TEXTGENHUB_IDLE_CLOSE_ENABLED === '1') {
+        try {
+          const activity = lockPath + '.activity.json';
+          const temporary = activity + '.' + randomUUID() + '.tmp';
+          const out = fs.openSync(temporary, 'wx', 0o600);
+          try {
+            fs.writeFileSync(out, JSON.stringify({ schema_version: 1, observed_ms: Date.now() }));
+            fs.fsyncSync(out);
+          } finally { fs.closeSync(out); }
+          fs.renameSync(temporary, activity);
+          schedule = true;
+        } catch { /* Missing activity evidence prevents idle shutdown. */ }
+      }
       fs.unlinkSync(lockPath);
+      if (schedule) {
+        try {
+          const worker = fileURLToPath(new URL('./idle-browser-worker.js', import.meta.url));
+          spawn(process.execPath, [worker, sessionLock[1], sessionLock[2]], {
+            detached: true, stdio: 'ignore', windowsHide: true
+          }).on('error', () => {}).unref();
+        } catch { /* A later operation can schedule another worker. */ }
+      }
       return true;
     } catch { return false; }
   }

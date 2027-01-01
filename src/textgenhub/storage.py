@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ctypes
 import contextvars
 import json
@@ -16,7 +17,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -31,8 +32,8 @@ _CACHE_DIRS = (
     Path("Default") / "ShaderCache",
 )
 _DEFAULT_CACHE_BUDGET = 512 * 1024 * 1024
-_DEFAULT_MIN_FREE = 5 * 1024 * 1024 * 1024
-_DEFAULT_RETENTION_DAYS = 30
+_DEFAULT_MIN_FREE = 20 * 1024 * 1024 * 1024
+_DEFAULT_RETENTION_DAYS = 7
 
 
 def _session_file() -> Path:
@@ -415,12 +416,28 @@ def _retirement_status(record: dict[str, Any], references: set[str], ambiguous: 
     if (record.get("retirementJournalState") != "committed" or
             not isinstance(record.get("retirementJournalId"), str) or not record["retirementJournalId"]):
         reasons.append("retirement_journal_unresolved")
+    # The registry flag alone is insufficient evidence of a committed transaction.
+    try:
+        transaction = record["retirementJournalId"]
+        if not isinstance(transaction, str) or str(uuid.UUID(transaction)) != transaction:
+            raise ValueError("invalid transaction")
+        journal_path = Path(str(_session_file()) + ".lifecycle." + transaction + ".json")
+        if not _safe_components(journal_path, journal_path.parent):
+            raise ValueError("unsafe journal")
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        if (journal.get("schema_version") != 2 or journal.get("state") != "committed" or
+                journal.get("operation") != "session_reinitialization" or
+                journal.get("transaction_id") != transaction or
+                journal.get("previous_session_id") != identity):
+            raise ValueError("unverified journal")
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        reasons.append("retirement_journal_unresolved")
     try:
         retired_at = datetime.fromisoformat(record["retiredAt"].replace("Z", "+00:00"))
         due = datetime.fromisoformat(record["retentionEligibleAt"].replace("Z", "+00:00"))
         if retired_at.tzinfo is None or due.tzinfo is None or due < retired_at:
             raise ValueError("invalid retirement interval")
-        if datetime.now(timezone.utc) < due:
+        if datetime.now(timezone.utc) < max(due, retired_at + timedelta(days=_retention_days())):
             reasons.append("retention_period_not_elapsed")
     except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
         reasons.append("retirement_timestamp_invalid")
@@ -557,8 +574,15 @@ def _quiescence(
         if state_dir.exists() and not _is_reparse(state_dir):
             for entry in os.scandir(state_dir):
                 name = entry.name
-                if name.endswith(".recovery"):
+                if name.endswith(".recovery") or ".cleanup." in name:
                     recovery_guards += 1
+                if name.startswith(sessions_file.name + ".lifecycle.") and name.endswith(".json"):
+                    try:
+                        journal = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+                        if journal.get("state") not in ("committed", "abandoned", "candidate_failed"):
+                            recovery_guards += 1
+                    except (OSError, ValueError, AttributeError):
+                        recovery_guards += 1
                 if name == ".textgenhub-storage-maintenance.lock":
                     try:
                         owner = json.loads(Path(entry.path).read_text(encoding="utf-8"))
@@ -684,6 +708,7 @@ def inspect_storage(
     quiescence = _quiescence(data, registry_errors, profiles, ignored_maintenance_operation)
     entries: list[dict[str, Any]] = []
     cache_entries: list[dict[str, Any]] = []
+    lifecycle_targets: list[dict[str, Any]] = []
     profile_report: list[dict[str, Any]] = []
     registered_cache_total: dict[str, list[dict[str, Any]]] = {}
     profile_root_safe = profile_root.exists() and _safe_components(profile_root, profile_root.parent)
@@ -728,7 +753,7 @@ def inspect_storage(
             scan = _scan_tree(path, categories=True)
             reasons = []
             if is_retired:
-                reasons.append("retired_session_profile_protected")
+                reasons.append("retired_session_profile")
             elif not session:
                 reasons.append("unregistered_is_not_disposable")
             if registry_errors:
@@ -749,6 +774,21 @@ def inspect_storage(
                 "exclusion_reasons": reasons or ["profile_data_is_protected"],
             }
             if session and not is_retired:
+                # Only exact model directories in an owned profile are candidates.
+                for relative in (Path("OptGuideOnDeviceModel"), Path("Default") / "OptGuideOnDeviceModel"):
+                    model = path / relative
+                    if not model.exists():
+                        continue
+                    safe = _safe_components(model, path) and model.is_dir()
+                    size = _scan_tree(model) if safe else None
+                    reasons = list(registry_errors) + list(quiescence["reasons"])
+                    if not safe or not size or not size["complete"] or not size["allocated_complete"]:
+                        reasons.append("model_inventory_incomplete_or_unsafe")
+                    item = _entry(model, "managed_chromium_model", size, eligible=not reasons, reasons=reasons)
+                    item["target_kind"] = "chromium_model"
+                    entries.append(item)
+                    if item["eligible"]:
+                        lifecycle_targets.append(item)
                 cache_dirs = _candidate_cache_dirs(path)
                 total = sum(item["logical_bytes"] or 0 for item in cache_dirs)
                 registered_cache_total[normalized] = cache_dirs
@@ -826,8 +866,19 @@ def inspect_storage(
             "retired_at": record.get("retiredAt"),
             "retention_eligible_at": record.get("retentionEligibleAt"),
         })
-        report["eligible"] = False
-        report["exclusion_reasons"] = sorted(set(report["exclusion_reasons"] + ["profile_deletion_requires_explicit_review"]))
+        if registry_errors:
+            reasons.extend(registry_errors)
+        if not quiescence["verified"]:
+            reasons.extend(quiescence["reasons"])
+        if not report["size_complete"]:
+            reasons.append("profile_size_incomplete_or_reparse")
+        if path.parent != profile_root:
+            reasons.append("profile_not_direct_child")
+        report["eligible"] = status == "unreferenced" and not reasons
+        report["exclusion_reasons"] = sorted(set(reasons))
+        report["target_kind"] = "retired_profile"
+        if report["eligible"]:
+            lifecycle_targets.append(report)
         entries.append(report)
 
     state_dir = sessions_file.parent
@@ -953,9 +1004,16 @@ def inspect_storage(
             "cache_targets_selected": len(selected),
             "eligible_cache_targets": sum(bool(item.get("eligible")) and item in selected for item in candidates),
             "excluded_cache_targets": sum(not bool(item.get("eligible")) for item in candidates),
+            "eligible_lifecycle_targets": len(lifecycle_targets),
+            "skipped_lifecycle_targets": sum(
+                row.get("target_kind") in ("retired_profile", "chromium_model") and not row.get("eligible")
+                for row in entries),
+            "profile_logical_bytes": sum(row.get("logical_bytes") or 0 for row in profile_report),
         },
         "entries": entries,
         "cache_cleanup_candidates": candidates,
+        "lifecycle_cleanup_candidates": lifecycle_targets,
+        "verified_temporary_targets": _journal_temps() if quiescence["verified"] else [],
     }
 
 
@@ -1044,7 +1102,7 @@ def _active_lock_reasons(directory: Path) -> list[str]:
     reasons = []
     try:
         for entry in os.scandir(directory):
-            if entry.name.endswith(".recovery"):
+            if entry.name.endswith(".recovery") or ".cleanup." in entry.name:
                 reasons.append("recovery_guard_present")
             if (entry.name.endswith(".lock") and
                     entry.name != ".textgenhub-storage-maintenance.lock" and
@@ -1066,74 +1124,229 @@ def _owns_maintenance(operation_id: str) -> bool:
         return False
 
 
+def _verified_journal_temp(path: Path, expected_digest: str) -> bool:
+    # Only atomic-write remnants with the exact contents of a completed journal.
+    try:
+        if (path.parent != _session_file().parent or
+                not re.fullmatch(r"storage-maintenance-journal\.json\.[0-9a-f]{32}\.tmp", path.name) or
+                not _safe_components(path, path.parent)):
+            return False
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
+            return False
+        content = path.read_bytes()
+        record = json.loads(content)
+        return (hashlib.sha256(content).hexdigest() == expected_digest and
+                record.get("schema_version") == 1 and record.get("state") == "completed" and
+                isinstance(record.get("operation_id"), str))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _journal_temps() -> list[dict[str, Any]]:
+    directory = _session_file().parent
+    journal = directory / "storage-maintenance-journal.json"
+    try:
+        if not _safe_components(journal, directory) or not journal.is_file() or journal.stat().st_size > 8192:
+            return []
+        content = journal.read_bytes()
+        if json.loads(content).get("state") != "completed":
+            return []
+        digest = hashlib.sha256(content).hexdigest()
+        return [{"path": str(path), "target_kind": "maintenance_temp", "digest": digest}
+                for path in directory.glob("storage-maintenance-journal.json.*.tmp")
+                if _verified_journal_temp(path, digest)]
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def _maintenance_journal(record: dict[str, Any]) -> None:
+    file = _session_file().parent / "storage-maintenance-journal.json"
+    if not _safe_components(file, file.parent):
+        raise OSError("Unsafe maintenance journal")
+    temporary = file.with_name(file.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, (json.dumps(record, sort_keys=True) + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, file)
+        if os.name != "nt":
+            fd = os.open(file.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _delete_cache_targets(manifest: dict[str, Any], operation_id: str) -> dict[str, Any]:
-    chosen = [
-        item for item in manifest["cache_cleanup_candidates"]
-        if item.get("selected_by_cache_budget") and item.get("eligible")
-    ]
-    if not chosen:
-        return {"deleted_targets": 0, "estimated_reclaimed_bytes": 0, "target_errors": 0}
+    def candidates(report):
+        return ([dict(item, target_kind="profile_cache") for item in report["cache_cleanup_candidates"]
+                 if item.get("selected_by_cache_budget") and item.get("eligible")]
+                + report["lifecycle_cleanup_candidates"])
+
     disk_path = _profile_root() if _profile_root().exists() else _session_file().parent
     try:
         before_free = shutil.disk_usage(disk_path).free
     except OSError:
         before_free = None
     deleted = estimated = errors = 0
+    blockers = []
+    journal_file = _session_file().parent / "storage-maintenance-journal.json"
+    pending = None
+    try:
+        if not _safe_components(journal_file, journal_file.parent):
+            raise ValueError("unsafe_journal")
+        if journal_file.exists():
+            journal = json.loads(journal_file.read_text(encoding="utf-8"))
+            if not isinstance(journal, dict) or journal.get("schema_version") != 1 or journal.get("state") not in ("intent", "completed"):
+                raise ValueError("invalid_journal")
+            if journal["state"] == "intent":
+                pending = journal
+    except (OSError, ValueError, TypeError):
+        return {"deleted_targets": 0, "estimated_reclaimed_bytes": 0, "target_errors": 1,
+                "blockers": ["maintenance_journal_unreadable_or_invalid"], "remaining_free_bytes": before_free}
+
+    temporary_targets = _journal_temps() if not pending else []
+    chosen = candidates(manifest)
+    if pending:
+        # Resume only a previously authorized target with the same filesystem identity.
+        # A partial cache deletion may no longer exceed budget, so it remains blocked.
+        chosen = [item for item in chosen if item["path"] == pending.get("path")
+                  and item["target_kind"] == pending.get("kind")]
+        try:
+            old_path = Path(pending["path"])
+            if not _inside(old_path, _profile_root()) or not _safe_components(old_path, _profile_root()):
+                raise ValueError("unsafe")
+            if not old_path.exists():
+                pending["state"] = "completed"
+                _maintenance_journal(pending)
+                pending = None
+                chosen = candidates(manifest)
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+        if pending and pending.get("kind") == "maintenance_temp":
+            temp = Path(pending.get("path", ""))
+            try:
+                if (temp.parent != _session_file().parent or not re.fullmatch(
+                        r"storage-maintenance-journal\.json\.[0-9a-f]{32}\.tmp", temp.name)
+                        or not _safe_components(temp, temp.parent)):
+                    raise ValueError("unsafe_temporary_target")
+                if not temp.exists():
+                    pending["state"] = "completed"
+                    _maintenance_journal(pending)
+                    pending = None
+                    chosen = candidates(manifest)
+                    info = None
+                else:
+                    info = temp.lstat()
+                if info is not None and (not _verified_journal_temp(temp, pending.get("digest", "")) or
+                        [info.st_dev, info.st_ino] != pending.get("identity") or
+                        not _owns_maintenance(operation_id) or _active_lock_reasons(_session_file().parent)):
+                    raise ValueError("interrupted_temp_identity_changed")
+                if info is not None:
+                    temp.unlink()
+                    pending["state"] = "completed"
+                    _maintenance_journal(pending)
+                    deleted += 1
+                    pending = None
+                    chosen = candidates(manifest)
+            except (OSError, ValueError):
+                blockers.append("interrupted_temp_requires_review")
+                errors += 1
+                chosen = []
+        if pending and not chosen:
+            blockers.append("interrupted_target_requires_review")
+            errors += 1
     for item in chosen:
         target = Path(item["path"])
         try:
-            # Recompute registry, complete inventories, budgets, locks, listeners
-            # and process evidence for EACH target. Never trust a stale plan.
             if not _owns_maintenance(operation_id):
-                errors += 1
-                continue
+                raise ValueError("maintenance_ownership_lost")
             fresh = inspect_storage(cleanup_plan=True, ignored_maintenance_operation=operation_id)
             if not fresh["quiescence"]["verified"] or _active_lock_reasons(_session_file().parent):
-                errors += 1
-                continue
-            normalized = os.path.normcase(os.path.abspath(target))
-            candidate = next((entry for entry in fresh["cache_cleanup_candidates"]
-                              if os.path.normcase(os.path.abspath(entry["path"])) == normalized
-                              and entry.get("eligible") and entry.get("selected_by_cache_budget")), None)
+                raise ValueError("maintenance_not_quiescent")
+            candidate = next((entry for entry in candidates(fresh)
+                              if entry["path"] == str(target) and entry["target_kind"] == item["target_kind"]), None)
             if candidate is None or not _safe_components(target, _profile_root()):
-                errors += 1
-                continue
+                raise ValueError("target_no_longer_eligible")
             before = target.lstat()
             current = _scan_tree(target)
             after = target.lstat()
+            identity = [before.st_dev, before.st_ino]
+            if not before.st_ino:
+                raise ValueError("target_filesystem_identity_unavailable")
             if (not current["complete"] or not current["allocated_complete"]
-                    or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+                    or identity != [after.st_dev, after.st_ino]
                     or not _safe_components(target, _profile_root())
                     or not _owns_maintenance(operation_id)
                     or _active_lock_reasons(_session_file().parent)):
-                errors += 1
-                continue
-            # Cooperating generators cannot start while the marker is held.
-            # Non-cooperating writers can still race filesystem operations.
+                raise ValueError("target_identity_or_inventory_changed")
+            if pending and (pending.get("identity") != identity or pending.get("path") != str(target)):
+                raise ValueError("interrupted_target_identity_changed")
+            journal = {"schema_version": 1, "state": "intent", "operation_id": operation_id,
+                       "path": str(target), "kind": item["target_kind"], "identity": identity}
+            _maintenance_journal(journal)
             shutil.rmtree(target)
+            journal["state"] = "completed"
+            _maintenance_journal(journal)
+            pending = None
             estimated += current.get("allocated_bytes") or current["logical_bytes"]
             deleted += 1
-        except OSError:
+        except (OSError, ValueError) as error:
             errors += 1
+            blockers.append(str(error))
+            # Never overwrite an unfinished journal with a different operation.
+            break
+    if not errors:
+        # Only duplicate completed journal writes are provably disposable.
+        for item in temporary_targets:
+            try:
+                target = Path(item["path"])
+                if (not _owns_maintenance(operation_id) or _active_lock_reasons(_session_file().parent)
+                        or not _verified_journal_temp(target, item["digest"])):
+                    raise ValueError("temporary_target_changed")
+                info = target.lstat()
+                intent = {"schema_version": 1, "state": "intent", "operation_id": operation_id,
+                          "path": str(target), "kind": "maintenance_temp", "digest": item["digest"],
+                          "identity": [info.st_dev, info.st_ino]}
+                _maintenance_journal(intent)
+                target.unlink()
+                intent["state"] = "completed"
+                _maintenance_journal(intent)
+                estimated += info.st_size
+                deleted += 1
+            except (OSError, ValueError) as error:
+                errors += 1
+                blockers.append(str(error))
+                break
     try:
         after_free = shutil.disk_usage(disk_path).free
     except OSError:
         after_free = None
-    delta = after_free - before_free if before_free is not None and after_free is not None else None
-    return {
-        "deleted_targets": deleted,
-        "estimated_reclaimed_bytes": estimated,
-        "free_space_delta_bytes": delta,
-        "target_errors": errors,
-    }
+    return {"deleted_targets": deleted, "estimated_reclaimed_bytes": estimated,
+            "free_space_delta_bytes": after_free - before_free if after_free is not None and before_free is not None else None,
+            "remaining_free_bytes": after_free, "target_errors": errors, "blockers": blockers}
 
 
-def cleanup_storage(*, apply: bool = False) -> dict[str, Any]:
+
+def cleanup_storage(*, apply: bool = False, if_low_space: bool = False) -> dict[str, Any]:
     if not apply:
         manifest = inspect_storage(cleanup_plan=True)
         manifest["mode"] = "dry-run"
         return manifest
 
+    if if_low_space:
+        report = inspect_storage(cleanup_plan=True)
+        free = report["disk"]["free_bytes"]
+        if free is None or free >= _min_free_bytes():
+            report.update(mode="apply", applied=False,
+                          apply_blocked_reasons=["disk_space_unavailable"] if free is None else ["space_threshold_not_crossed"])
+            return report
     state_dir = _session_file().parent
     if not _safe_components(state_dir, Path(state_dir.anchor)):
         result = inspect_storage(cleanup_plan=True)

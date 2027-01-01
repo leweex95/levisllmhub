@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [string] $EvidenceRoot = (Join-Path $env:LOCALAPPDATA 'textgenhub\qualification'),
+    [switch] $StorageReadOnly,
     [switch] $Live,
     [switch] $DedicatedProfileConfirmed,
     [string] $ConversationUrl,
@@ -20,6 +21,7 @@ $receipt = [ordered]@{
     startedUtc = [DateTime]::UtcNow.ToString('o')
     commit = $null
     windows = $env:OS
+    storageReadOnlyRequested = [bool]$StorageReadOnly
     liveRequested = [bool]$Live
     verdict = 'failed'
     steps = @()
@@ -63,6 +65,11 @@ try {
     Invoke-QualificationStep 'python-build' 'poetry' @('build','--output',$build)
     Invoke-QualificationStep 'npm-pack' 'npm.cmd' @('pack','--dry-run','--json')
     Invoke-QualificationStep 'session-inspection' 'poetry' @('run','textgenhub','sessions','list') -PrivateOutput
+    if ($StorageReadOnly) {
+        # Inventory stays local because it contains private paths.
+        Invoke-QualificationStep 'storage-inspect' 'poetry' @('run','textgenhub','storage','inspect','--json') -PrivateOutput
+        Invoke-QualificationStep 'storage-plan' 'poetry' @('run','textgenhub','storage','cleanup','--dry-run','--json') -PrivateOutput
+    }
     if ($Live) {
         # This adds a test turn and closes only the explicitly authorized dedicated browser.
         $shell = (Get-Process -Id $PID).Path
