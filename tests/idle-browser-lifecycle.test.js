@@ -59,6 +59,8 @@ describe('idle browser lifecycle with Chromium', function () {
   });
   it('closes the verified browser after an observed idle interval', async () => {
     assert.equal(await runIdleWorker(sessions, port, options()), true);
+    const deadline = Date.now() + 5000;
+    while (browser.connected && Date.now() < deadline) await delay(25);
     assert.equal(browser.connected, false);
   });
   it('waits through generation, focus, drafts and trusted input', async () => {

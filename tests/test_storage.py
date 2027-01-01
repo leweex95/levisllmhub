@@ -365,3 +365,45 @@ def test_qualification_is_read_only_and_reports_permissions(storage_layout):
     assert any(t["path"] == str(cache) and t["root_permissions"] for t in report["targets"])
     assert sorted(str(p) for p in state.rglob("*")) == before
     assert profile.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows effective access handles")
+def test_windows_access_denied_is_reported_without_mutation(tmp_path):
+    import subprocess
+    target = tmp_path / "denied"
+    target.mkdir()
+    child = target / "keep"
+    child.write_text("unchanged")
+    # Deny DELETE on the child and DELETE_CHILD on its parent for this user.
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$p = $env:TGH_TEST_TARGET
+$c = Join-Path $p 'keep'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$parentAcl = Get-Acl -LiteralPath $p
+$childAcl = Get-Acl -LiteralPath $c
+$parentOriginal = $parentAcl.GetSecurityDescriptorSddlForm('All')
+$childOriginal = $childAcl.GetSecurityDescriptorSddlForm('All')
+try {
+  $parentAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    $sid, [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles,
+    [Security.AccessControl.AccessControlType]::Deny))
+  Set-Acl -LiteralPath $p -AclObject $parentAcl
+  $childAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    $sid, [Security.AccessControl.FileSystemRights]::Delete,
+    [Security.AccessControl.AccessControlType]::Deny))
+  Set-Acl -LiteralPath $c -AclObject $childAcl
+  & $env:TGH_TEST_PYTHON -c "from pathlib import Path; import os; from textgenhub.storage import _permission_probe; p=_permission_probe(Path(os.environ['TGH_TEST_TARGET'])/'keep'); assert not p['delete']['allowed'] and not p['parent_delete_child']['allowed'], p"
+  if ($LASTEXITCODE -ne 0) { throw 'Access probe failed' }
+} finally {
+  $childAcl.SetSecurityDescriptorSddlForm($childOriginal)
+  Set-Acl -LiteralPath $c -AclObject $childAcl
+  $parentAcl.SetSecurityDescriptorSddlForm($parentOriginal)
+  Set-Acl -LiteralPath $p -AclObject $parentAcl
+}
+"""
+    import sys
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                   env={**os.environ, "TGH_TEST_TARGET": str(target), "TGH_TEST_PYTHON": sys.executable},
+                   check=True, capture_output=True, text=True)
+    assert child.read_text() == "unchanged"
