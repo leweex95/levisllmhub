@@ -215,7 +215,7 @@ try {
         }
         $listeners = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object State -eq Listen | Select-Object -ExpandProperty LocalPort)
         if (@($plan | Where-Object { $listeners -contains $_.to }).Count) { throw 'Target listener appeared.' }
-        [IO.File]::Replace($temp,$path,$null)
+        [IO.File]::Replace($temp,$path,[NullString]::Value)
         if ((Hash-File $path) -ne $newHash) { throw 'Post-replacement hash mismatch. Stop clients and review backup.' }
         @{ mode=$Mode; registryHash=$newHash; backupManifest=$BackupManifest; manifest=$manifest } | ConvertTo-Json
     } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp } }

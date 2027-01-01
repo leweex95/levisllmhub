@@ -135,3 +135,44 @@ try {
     } catch { if ($_.Exception.Message -eq 'Unexpected apply success') { throw } }
     if ((Get-FileHash $file).Hash -ne $before) { throw 'Registry changed despite blocker.' }
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }
+
+# Exercise actual atomic replacement and rollback on isolated Windows files.
+& {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('tgh-atomic-test-' + [guid]::NewGuid())
+    New-Item -ItemType Directory $root | Out-Null
+    function Get-CimInstance { @() }
+    function Get-NetTCPConnection { @() }
+    try {
+        $file = Join-Path $root 'sessions.json'
+        $rows = @(
+            @{index=1; id='one'; debugPort=9222; userDataDir="$root/one"},
+            @{index=7; id='seven'; debugPort=9222; userDataDir="$root/seven"},
+            @{index=10; id='ten'; debugPort=9223; userDataDir="$root/ten"},
+            @{index=0; id='translation-a'; debugPort=9224; userDataDir="$root/a"},
+            @{index=$null; id='translation-b'; debugPort=9225; userDataDir="$root/b"}
+        )
+        @{sessions=$rows; metadata=@{token='synthetic'; conversation='stable'}} |
+            ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $file -Encoding utf8
+        $original = [IO.File]::ReadAllBytes($file)
+        $before = (Get-FileHash $file).Hash
+        $script = Join-Path $PSScriptRoot '../scripts/Repair-TextGenHubDebugPorts.ps1'
+        $applied = & $script -RegistryPath $file -Mode Apply -ExpectedHash $before -ClientsStopped -Confirm:$false | ConvertFrom-Json
+        $backup = Join-Path ([IO.Path]::GetDirectoryName($applied.manifest)) 'sessions.json'
+        if ((Get-FileHash $backup).Hash -ne $before -or
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($backup)) -cne [Convert]::ToBase64String($original)) {
+            throw 'Backup bytes differ.'
+        }
+        $actual = Get-Content -Raw $file | ConvertFrom-Json
+        if (($actual.sessions.debugPort -join ',') -ne '9231,9232,9233,9224,9225' -or
+            ($actual.sessions.id -join ',') -ne 'one,seven,ten,translation-a,translation-b' -or
+            $actual.metadata.token -ne 'synthetic' -or $actual.metadata.conversation -ne 'stable') {
+            throw 'Unexpected registry changes.'
+        }
+        $marker = Join-Path $root '.textgenhub-storage-maintenance.lock'
+        if (Test-Path $marker) { throw 'Apply left maintenance lock.' }
+        $null = & $script -RegistryPath $file -Mode Rollback -ExpectedHash $applied.registryHash -BackupManifest $applied.manifest -ClientsStopped -Confirm:$false
+        if ((Get-FileHash $file).Hash -ne $before -or
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -cne [Convert]::ToBase64String($original) -or
+            (Test-Path $marker)) { throw 'Rollback or lock cleanup failed.' }
+    } finally { Remove-Item -LiteralPath $root -Recurse -Force }
+}
