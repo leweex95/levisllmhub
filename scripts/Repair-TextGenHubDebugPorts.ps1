@@ -23,13 +23,13 @@ Assert-PlainPath $path
 function Hash-File([string] $p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash }
 function Read-Registry([string] $p) {
     # JsonNode preserves date strings and unknown fields.
-    [System.Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($p))
+    return ,([System.Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($p)))
 }
 $hash = Hash-File $path
 $root = Read-Registry $path
 if ($root['sessions'] -isnot [System.Text.Json.Nodes.JsonArray]) { throw 'Invalid session registry.' }
 $mapping = @{ 1 = @(9222,9231); 7 = @(9222,9232); 10 = @(9223,9233) }
-$rows = @($root['sessions'].GetEnumerator())
+$rows = @($root['sessions'].AsArray())
 $all = @($rows)
 if ($root['metadata'] -and $root['metadata']['retiredSessions']) {
     foreach ($r in $root['metadata']['retiredSessions'].AsArray()) {
