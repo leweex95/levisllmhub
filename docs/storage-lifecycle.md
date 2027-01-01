@@ -133,3 +133,38 @@ Variables set `TEXTGENHUB_PRODUCTION_RUNNER_NAME` to the exact runner name,
 `%LOCALAPPDATA%\chromium-chatgpt-sessions` path. Leave
 `TEXTGENHUB_STORAGE_APPLY_ENABLED` unset. Verify the runner account owns the
 intended roots. Repository settings require administrative access to inspect.
+
+## Windows debug-port remediation
+
+Use PowerShell 7.2+ on Windows. Stop all TextGenHub clients and managed browsers
+first. The utility conservatively rejects any running Node, Python or Chrome
+process. It does not stop processes or alter recovery records.
+
+```powershell
+$tool = '.\scripts\Repair-TextGenHubDebugPorts.ps1'
+& $tool
+# Independently review every archived recovery record and its bound requests.
+# Supply a private JSON object mapping each reviewed archive filename to SHA256.
+& $tool -ReviewedEvidence 'C:\private\reviewed-archives.json' -ClientsStopped
+# Copy the registryHash from the fresh dry run. Apply only with no blockers.
+& $tool -Mode Apply -ReviewedEvidence 'C:\private\reviewed-archives.json' -ClientsStopped -ExpectedHash '<SHA256>'
+# Use the returned manifest and the current registry hash for rollback.
+& $tool -Mode Rollback -BackupManifest '<backup-directory>\manifest.json' -ReviewedEvidence 'C:\private\reviewed-archives.json' -ClientsStopped -ExpectedHash '<current SHA256>'
+```
+
+Archive acknowledgement requires independent verification of request disposition
+and conversation ownership. Never acknowledge active locks or unresolved
+submissions. Index-only bindings for affected sessions block migration.
+Inspect both provider registries, managed tabs, stable session IDs and request
+journals. Port changes leave those records untouched. The utility checks
+listeners and process snapshots again before replacement. Stop non-cooperating
+clients throughout the operation. These checks cannot prevent external processes
+from starting between checks. Rollback restores the exact backup and reintroduces
+the original port conflicts. Keep clients stopped until conflicts are resolved.
+
+The backup and manifest contain private local information. Retain them securely.
+Hardcoded 9222 defaults exist in browser launch and legacy routing code.
+The migration changes explicit registry ports only. Do not start a client
+that ignores configured ports. Review `session-routing.js`,
+`session-lifecycle.js`, both provider conversation CLIs and
+`attempt-lock.js` before restarting. No authentication files are copied or edited.

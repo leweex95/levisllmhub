@@ -82,6 +82,10 @@ jobs:
           poetry install --sync
           npm ci
 
+      - name: Test guarded port remediation on synthetic data
+        shell: pwsh
+        run: ./tests/windows-debug-port-remediation.ps1
+
       - name: Run Windows storage and lifecycle tests
         shell: pwsh
         run: |
