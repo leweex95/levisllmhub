@@ -10,7 +10,7 @@ import { stableSnapshot } from './lib/snapshot-stability.js';
 import { globalLogger } from './lib/logger.js';
 import { registeredBrowserOwners } from './lib/provider-lock-owners.js';
 import { diagnostic, registrySummary } from './lib/conversation-health.js';
-import { acquireAttemptLock, inspectAttemptLock, reconcileAttemptLock, reconcilePersistentLock, reconcileRegisteredPersistentLock, reapIdleSessionLock } from './lib/attempt-lock.js';
+import { acquireAttemptLock, acquireAttemptLockWhenAvailable, inspectAttemptLock, reconcileAttemptLock, reconcilePersistentLock, reconcileRegisteredPersistentLock, reapIdleSessionLock } from './lib/attempt-lock.js';
 import { connectToExistingChrome, launchControlledChromium, ensureLoggedIn, prepareComposerAndSubmit } from './lib/index.js';
 import { conversationIdFrom, createHandle, attachHandle, assertIdentity, snapshotMatchesIdentity } from './lib/conversation-store.js';
 import { prepareRequest, transition, inspectTurns, turnBaseline, historyEvidence, historyBaseline, anchoredSnapshot, classifyProblem, recordOutage, retryDelay, duration, applyObservation, observeState, digest, renderedPromptDigest, submissionObserved, requestHydrated, baselineEnd, matchesObservedPrompt } from './lib/request-lifecycle.js';
@@ -18,6 +18,7 @@ import { accountIdentity, restrictionFor, recordRestriction } from './lib/accoun
 import { managedPage, closeOtherPages, requiresConversationNavigation, recoverSuspendedNavigation } from './lib/managed-page.js';
 import { cleanupBrowser } from './lib/browser-cleanup.js';
 import { acquireSessionLock } from './lib/session-routing.js';
+import { resolveSession } from './lib/session-lifecycle.js';
 
 // The persistent interface emits its own content-free diagnostics.
 globalLogger.log = () => {};
@@ -41,7 +42,7 @@ async function takeLock(file, timeout = 120000, recover = null) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const deadline = Date.now() + timeout;
   do {
-    try { return acquireAttemptLock(file); }
+      try { return await acquireAttemptLockWhenAvailable(file, { timeout: Math.max(100, deadline - Date.now()) }); }
     catch (error) {
       // Another owner can release the file between exclusive open and inspection.
       if (!fs.existsSync(file)) {
@@ -70,10 +71,10 @@ async function transaction(action) {
 }
 const identityKey = item => createHash('sha256').update(item.conversationId || item.handle).digest('hex');
 function getSession(index) {
-  const sessions = JSON.parse(fs.readFileSync(sessionsPath, 'utf8')).sessions || [];
-  const session = sessions.find(s => s.index === index);
-  if (!session) throw new Error('Configured ChatGPT session not found');
-  return session;
+  return resolveSession(JSON.parse(fs.readFileSync(sessionsPath, 'utf8')), index);
+}
+function getConversationSession(item) {
+  return resolveSession(JSON.parse(fs.readFileSync(sessionsPath, 'utf8')), item.session, item.sessionId || null);
 }
 async function connected(session) {
   const port = session.debugPort || 9222;
@@ -202,6 +203,7 @@ async function main() {
         const session = Number(options.session || 0);
         if (!Number.isSafeInteger(session) || session < 0) throw new Error('Invalid session');
         const item = command === 'create' ? createHandle(registry, session) : attachHandle(registry, options.url || options.id, session);
+        item.sessionId = getSession(session).id;
         writeRegistry(registry);
         return { handle: item.handle, conversationId: item.conversationId };
       });
@@ -271,7 +273,7 @@ async function main() {
           Object.values(registry.conversations).some(c => c.handle !== handle && c.conversationId === candidate))
         throw fail('submission_outcome_uncertain', 'creation_recovery_denied');
       targetLock = await takeLock(registryPath + '.conversation.' + identityKey({ conversationId: candidate }) + '.lock');
-      const session = getSession(item.session);
+      const session = getConversationSession(item);
       const lockPath = sessionsPath + '.' + (session.debugPort || 9222) + '.lock';
       if (req.lockOwner && fs.existsSync(lockPath)) {
         try { reconcilePersistentLock(lockPath, req.lockOwner); } catch {}
@@ -310,7 +312,7 @@ async function main() {
         if (recorded) return { confirmedUnsubmitted: false };
       }
       checkChatHold();
-      const session = getSession(item.session);
+      const session = getConversationSession(item);
       accountLock = await takeLock(registryPath + '.account.' + accountIdentity(session) + '.lock');
       browserLock = await takeLock(sessionsPath + '.' + (session.debugPort || 9222) + '.lock');
       try {
@@ -379,7 +381,7 @@ async function main() {
       if (command === 'submit') throw Object.assign(fail(hold.state, hold.reason), { hold });
       return result(handle, id, item, hold.state, hold);
     }
-    let session = getSession(item.session);
+    let session = getConversationSession(item);
     let accountKey = accountIdentity(session);
     let lockPath = sessionsPath + '.' + (session.debugPort || 9222) + '.lock';
     // Recover only the exact lock owned by this persisted persistent submission.
@@ -405,7 +407,7 @@ async function main() {
           lockPath = sessionsPath + '.' + (session.debugPort || 9222) + '.lock';
           try { accountLock = acquireAttemptLock(registryPath + '.account.' + accountKey + '.lock'); }
           catch { throw fail('service_unavailable', 'operation_lock_busy'); }
-          if (selected.rerouted) { item.session = session.index; await save(); }
+          if (selected.rerouted) { item.session = session.index; item.sessionId = session.id; await save(); }
         } else {
           accountLock = await takeLock(registryPath + '.account.' + accountKey + '.lock');
         }

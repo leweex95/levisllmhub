@@ -134,8 +134,16 @@ describe('Persistent request recovery', function () {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgh-restart-'));
     try {
       const file = path.join(dir, 'registry.json');
+      const sessions = path.join(dir, 'sessions.json');
+      fs.writeFileSync(sessions, JSON.stringify({ sessions: [{
+        index: 0, id: 'test-session', debugPort: 19222, userDataDir: path.join(dir, 'profile'),
+      }], metadata: {} }));
       const run = (...args) => spawnSync(process.execPath, [cli, ...args], {
-        encoding: 'utf8', env: { ...process.env, TEXTGENHUB_CONVERSATIONS: file }
+        encoding: 'utf8', env: {
+          ...process.env,
+          TEXTGENHUB_CONVERSATIONS: file,
+          TEXTGENHUB_SESSIONS_FILE: sessions,
+        }
       });
       const attached = run('attach', '--id', '01234567-89ab-cdef-0123-456789abcdef');
       assert.equal(attached.status, 0, attached.stderr);

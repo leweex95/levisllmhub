@@ -7,11 +7,19 @@ const { spawn, spawnSync } = require('node:child_process');
 describe('Multi-conversation isolation', function () {
   const cli = path.resolve('src/textgenhub/webui/chatgpt/conversation_cli.js');
   const ids = ['01234567-89ab-cdef-0123-456789abcdef', '11234567-89ab-cdef-0123-456789abcdef'];
-  let dir, registry, env;
+  let dir, registry, sessions, env;
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgh-multi-'));
     registry = path.join(dir, 'registry.json');
-    env = { ...process.env, TEXTGENHUB_CONVERSATIONS: registry };
+    sessions = path.join(dir, 'sessions.json');
+    fs.writeFileSync(sessions, JSON.stringify({ sessions: [{
+      index: 0, id: 'test-session', debugPort: 19222, userDataDir: path.join(dir, 'profile'),
+    }], metadata: {} }));
+    env = {
+      ...process.env,
+      TEXTGENHUB_CONVERSATIONS: registry,
+      TEXTGENHUB_SESSIONS_FILE: sessions,
+    };
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
   function run(...args) {

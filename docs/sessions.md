@@ -8,6 +8,12 @@ Sessions are stored centrally at:
 
 `%LOCALAPPDATA%\textgenhub\sessions.json`
 
+Reinitializing an existing index registers a new profile only after its login
+succeeds. The prior profile is retained as a retired session, and persistent
+conversation handles and caller-owned conversation scopes keep using their
+stable session identity rather than silently switching to the new profile.
+Retired profiles remain protected from automatic deletion.
+
 ## CLI Commands
 
 ```bash

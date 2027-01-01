@@ -5,12 +5,14 @@ import os
 import argparse
 import requests
 from datetime import datetime, timezone
+from ...storage import track_generation
 try:
     from .usage import record_response
 except ImportError:  # Direct execution of this module
     from usage import record_response
 
 
+@track_generation("deepseek-api")
 def ask(
     prompt: str,
     api_key: str | None = None,

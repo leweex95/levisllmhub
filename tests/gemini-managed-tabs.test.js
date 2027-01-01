@@ -25,4 +25,26 @@ describe('Gemini managed tabs', () => {
     legacy.$eval = async () => false;
     assert.deepEqual(await closeLegacy({ pages: async () => [legacy] }, {}, records, 0, () => {}), ['user']);
   });
+
+  it('does not close a tab pinned to a retired session with a reused index', async () => {
+    const { closeObsolete } = await import('../src/textgenhub/webui/gemini/managed-tabs.js');
+    const page = {
+      closed: false,
+      url: () => 'https://gemini.google.com/app/abcdef1234567890',
+      $eval: async () => false,
+      createCDPSession: async () => ({
+        send: async () => ({ targetInfo: { targetId: 'old-tab' } }),
+        detach: async () => {},
+      }),
+      close: async function () { this.closed = true; },
+    };
+    const tabs = { 'old-tab': { handle: 'h', session: 0, sessionId: 'old-session' } };
+    const conversations = { h: { handle: 'h', session: 0, sessionId: 'old-session',
+      conversationId: 'abcdef1234567890', requests: {} } };
+    assert.deepEqual(await closeObsolete(
+      { pages: async () => [page] }, tabs, conversations,
+      { index: 0, id: 'new-session' },
+    ), []);
+    assert.equal(page.closed, false);
+  });
 });

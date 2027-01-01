@@ -23,11 +23,15 @@ export async function managedPages(browser, tabs) {
   }
   return found;
 }
+function belongsToSession(record, session) {
+  if (typeof session !== 'object') return record.session === session;
+  return record.sessionId ? record.sessionId === session.id : record.session === session.index;
+}
 export async function closeObsolete(browser, tabs, conversations, session) {
   const closed = [];
   for (const { id, page, handle } of await managedPages(browser, tabs)) {
     const item = conversations[handle];
-    if (tabs[id].session !== session || !item) continue;
+    if (!belongsToSession(tabs[id], session) || !item) continue;
     if (Object.values(item.requests).some(r => !['completed', 'failed'].includes(r.state))) continue;
     // A user may have navigated the managed tab to a different conversation.
     if (item.conversationId && geminiId(page.url()) !== item.conversationId) continue;
@@ -44,7 +48,7 @@ export async function closeLegacy(browser, tabs, conversations, session, readDom
   for (const page of await browser.pages()) {
     const conversationId = geminiId(page.url());
     if (!conversationId) continue;
-    const item = Object.values(conversations).find(c => c.session === session && c.conversationId === conversationId);
+    const item = Object.values(conversations).find(c => belongsToSession(c, session) && c.conversationId === conversationId);
     if (!item || !Object.keys(item.requests).length ||
         Object.values(item.requests).some(r => r.state !== 'completed')) continue;
     try {

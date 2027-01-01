@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "automatic_profile_deletion": false,
+  "automatic_model_deletion": false,
+  "eligible_targets": [
+    {
+      "path_pattern": "<registered-managed-profile>/Default/Cache",
+      "purpose": "Chromium HTTP cache",
+      "conditions": [
+        "session registry is valid and unambiguous",
+        "profile and cache tree inventory is complete",
+        "all TextGenHub browser/session locks are absent",
+        "no recovery guard or maintenance operation is active",
+        "no registered debug listener or matching/unverifiable managed browser process exists",
+        "per-profile cache budget is exceeded"
+      ]
+    },
+    {
+      "path_pattern": "<registered-managed-profile>/Default/Code Cache",
+      "purpose": "Chromium code cache",
+      "conditions": [
+        "same quiescence, registry, completeness, and budget conditions as the HTTP cache"
+      ]
+    },
+    {
+      "path_pattern": "<registered-managed-profile>/Default/GPUCache",
+      "purpose": "Chromium GPU cache",
+      "conditions": [
+        "same quiescence, registry, completeness, and budget conditions as the HTTP cache"
+      ]
+    },
+    {
+      "path_pattern": "<registered-managed-profile>/Default/DawnGraphiteCache",
+      "purpose": "Chromium graphics cache",
+      "conditions": [
+        "same quiescence, registry, completeness, and budget conditions as the HTTP cache"
+      ]
+    },
+    {
+      "path_pattern": "<registered-managed-profile>/Default/GrShaderCache",
+      "purpose": "Chromium shader cache",
+      "conditions": [
+        "same quiescence, registry, completeness, and budget conditions as the HTTP cache"
+      ]
+    },
+    {
+      "path_pattern": "<registered-managed-profile>/Default/ShaderCache",
+      "purpose": "Chromium shader cache",
+      "conditions": [
+        "same quiescence, registry, completeness, and budget conditions as the HTTP cache"
+      ]
+    }
+  ],
+  "always_protected": [
+    "registered or unregistered profile directories as a whole",
+    "cookies, local storage, IndexedDB, service workers, and conversation state",
+    "extensions and extension storage",
+    "on-device model assets and model download data",
+    "session and conversation registries",
+    "caller-owned conversation scope files",
+    "recovery journals, archives, and lock evidence",
+    "shared Puppeteer/Chrome binaries",
+    "temporary data with uncertain ownership",
+    "paths outside the exact allowlisted cache targets"
+  ],
+  "operator_controls": {
+    "dry_run_is_default": true,
+    "scheduled_workflow_operation": "inspect_only",
+    "apply_requires_manual_dispatch": true,
+    "apply_requires_repository_variable": "TEXTGENHUB_STORAGE_APPLY_ENABLED=true",
+    "apply_environment": "storage-maintenance-approval"
+  }
+}

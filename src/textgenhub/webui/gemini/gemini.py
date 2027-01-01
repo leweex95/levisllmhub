@@ -6,9 +6,11 @@ from pathlib import Path
 import subprocess
 
 from ... import _ensure_node_deps
+from ...storage import track_generation
 from .conversation import Conversation, ConversationError
 
 
+@track_generation("gemini")
 def ask(prompt: str, *, session: int | None = None, timeout: int = 120) -> str:
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("prompt must be nonempty")

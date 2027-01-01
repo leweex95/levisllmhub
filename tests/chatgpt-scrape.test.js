@@ -71,6 +71,51 @@ describe('ChatGPT exact conversation deletion', function () {
     assert.ok(await page.$('#other'));
     assert.equal(new URL(page.url()).pathname, '/');
   });
+  it('resolves a local hidden menu despite duplicate links and hover rerendering', async () => {
+    await page.goto('https://chatgpt.com/c/' + target);
+    await page.setContent(`
+      <div><a href="/c/${target}">Duplicate</a></div>
+      <div id="row"><a href="/c/${target}">Target</a>
+        <span><button>Other</button><button aria-haspopup="menu" style="visibility:hidden">Options</button></span>
+      </div>
+      <div id="menu" role="menu" hidden><button role="menuitem">Delete</button></div>
+      <div id="confirm" role="dialog" hidden>Delete chat?<button>Delete</button></div>
+    `);
+    await page.evaluate(() => {
+      const row = document.querySelector('#row');
+      row.addEventListener('mouseenter', () => {
+        const replacement = row.cloneNode(true);
+        replacement.querySelector('[aria-haspopup]').style.visibility = 'visible';
+        replacement.querySelector('[aria-haspopup]').onclick = () => document.querySelector('#menu').hidden = false;
+        row.replaceWith(replacement);
+        document.body.dataset.rerendered = 'yes';
+      }, { once: true });
+      document.querySelector('[role=menuitem]').onclick = () => {
+        document.querySelector('#menu').hidden = true;
+        document.querySelector('#confirm').hidden = false;
+      };
+      document.querySelector('#confirm button').onclick = () => {
+        document.querySelectorAll('a[href]').forEach(a => a.parentElement.remove());
+        document.querySelector('#confirm').hidden = true;
+        history.pushState({}, '', '/');
+      };
+    });
+    const detached = await page.$('#row a');
+    await deleteConversation(page, target);
+    assert.equal(await page.evaluate(() => document.body.dataset.rerendered), 'yes');
+    assert.equal(await detached.evaluate(el => el.isConnected), false);
+    await detached.dispose();
+  });
+
+  it('rejects multiple actionable rows without opening any menu', async () => {
+    const { resolveConversationRow } = await import('../src/textgenhub/webui/chatgpt/lib/index.js');
+    await page.goto('https://chatgpt.com/c/' + target);
+    await page.setContent(`<div><a href="/c/${target}">A</a><button aria-haspopup="menu">Options</button></div>
+      <div><a href="/c/${target}">B</a><button aria-haspopup="menu">Options</button></div>`);
+    assert.equal(await page.evaluate(resolveConversationRow, target, 'link'), null);
+    assert.equal((await page.evaluate(resolveConversationRow, target, 'diagnostics')).candidateRows, 2);
+  });
+
 });
 
 describe('ChatGPT stdin prompt admission (offline)', function () {

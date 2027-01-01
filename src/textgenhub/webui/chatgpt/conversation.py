@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ... import _ensure_node_deps
+from ...storage import track_generation
 
 
 class ConversationError(RuntimeError):
@@ -80,6 +81,7 @@ class Conversation:
             raise ValueError("Confirm chat availability before clearing a hold")
         return _run("chat-block-clear", "--handle", self.handle, "--confirm-chat-available")
 
+    @track_generation("chatgpt-persistent")
     def submit(self, prompt: str, request_id: str) -> dict[str, Any]:
         """Submit once and return immediately; response retrieval is separate."""
         if not prompt or not request_id:

@@ -6,8 +6,8 @@ const net = require('node:net');
 const {spawnSync}=require('node:child_process');
 const {pathToFileURL}=require('node:url');
 describe('Durable browser invocation lock', function () {
-  let acquireAttemptLock, inspectAttemptLock, reconcileAttemptLock, abandonLegacyEmptyLock, abandonUncertainJournal, SESSION_LOCK_IDLE_MS, dirs;
-  before(async function () { ({acquireAttemptLock,inspectAttemptLock,reconcileAttemptLock,abandonLegacyEmptyLock,abandonUncertainJournal,SESSION_LOCK_IDLE_MS}=await import('../src/textgenhub/webui/chatgpt/lib/attempt-lock.js')); });
+  let acquireAttemptLock, acquireAttemptLockWhenAvailable, storageMaintenanceLockPath, inspectAttemptLock, reconcileAttemptLock, abandonLegacyEmptyLock, abandonUncertainJournal, SESSION_LOCK_IDLE_MS, dirs;
+  before(async function () { ({acquireAttemptLock,acquireAttemptLockWhenAvailable,storageMaintenanceLockPath,inspectAttemptLock,reconcileAttemptLock,abandonLegacyEmptyLock,abandonUncertainJournal,SESSION_LOCK_IDLE_MS}=await import('../src/textgenhub/webui/chatgpt/lib/attempt-lock.js')); });
  beforeEach(function () { dirs=[]; });
  afterEach(function () { for(const dir of dirs)fs.rmSync(dir,{recursive:true,force:true}); });
   function makePath(){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'attempt-lock-'));dirs.push(dir);return path.join(dir,'session.lock');}
@@ -71,6 +71,16 @@ describe('Durable browser invocation lock', function () {
    assert.equal(archive.journal.at(-1).phase,phase);assert.equal(archive.replay_permitted,false);
    const next=acquireAttemptLock(p);assert.equal(next.releaseIfSafe(),true);
   }
+  });
+  it('blocks new browser locks while storage maintenance owns its marker',async function(){
+   const p=makePath(),maintenance=storageMaintenanceLockPath(p);
+   fs.writeFileSync(maintenance,'maintenance');
+   assert.throws(()=>acquireAttemptLock(p),{code:'TEXTGENHUB_STORAGE_MAINTENANCE'});
+   await assert.rejects(acquireAttemptLockWhenAvailable(p,{timeout:10,pollMs:1}),
+    {code:'TEXTGENHUB_STORAGE_MAINTENANCE'});
+   fs.unlinkSync(maintenance);
+   const lock=acquireAttemptLock(p);
+   assert.equal(lock.releaseIfSafe(),true);
   });
    it('does not reconcile dead-owner uncertain, current-owner, malformed or legacy records',function(){
    const p=makePath();abandoned(p,'submission_uncertain');

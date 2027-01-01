@@ -1,0 +1,170 @@
+name: Windows Storage Maintenance
+
+on:
+  schedule:
+    - cron: "23 9 * * *"
+    - cron: "43 9 * * 0"
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Storage operation (scheduled runs are always audit-only)"
+        required: true
+        default: inspect
+        type: choice
+        options:
+          - inspect
+          - cleanup-dry-run
+          - cleanup-apply
+
+permissions:
+  contents: read
+
+concurrency:
+  group: textgenhub-windows-storage-maintenance
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: github.event_name == 'schedule' || inputs.operation == 'inspect'
+    runs-on: [self-hosted, windows, textgenhub-production]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify production runner and storage roots
+        shell: pwsh
+        env:
+          TEXTGENHUB_EXPECTED_RUNNER_NAME: ${{ vars.TEXTGENHUB_PRODUCTION_RUNNER_NAME }}
+          TEXTGENHUB_EXPECTED_SESSIONS_FILE: ${{ vars.TEXTGENHUB_PRODUCTION_SESSIONS_FILE }}
+          TEXTGENHUB_EXPECTED_PROFILE_ROOT: ${{ vars.TEXTGENHUB_PRODUCTION_PROFILE_ROOT }}
+        run: ./scripts/Assert-TextGenHubProductionRoot.ps1
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.13"
+      - name: Prepare isolated storage CLI
+        id: prepare
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          python -m venv $venv
+          & (Join-Path $venv 'Scripts\python.exe') -m pip install --disable-pip-version-check -e $env:GITHUB_WORKSPACE
+      - name: Read-only storage inspection
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $python = Join-Path $venv 'Scripts\python.exe'
+          & $python -m textgenhub.cli storage inspect
+      - name: Remove workflow virtual environment
+        if: always() && steps.prepare.outcome == 'success'
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+
+  dry-run:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'cleanup-dry-run'
+    runs-on: [self-hosted, windows, textgenhub-production]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify production runner and storage roots
+        shell: pwsh
+        env:
+          TEXTGENHUB_EXPECTED_RUNNER_NAME: ${{ vars.TEXTGENHUB_PRODUCTION_RUNNER_NAME }}
+          TEXTGENHUB_EXPECTED_SESSIONS_FILE: ${{ vars.TEXTGENHUB_PRODUCTION_SESSIONS_FILE }}
+          TEXTGENHUB_EXPECTED_PROFILE_ROOT: ${{ vars.TEXTGENHUB_PRODUCTION_PROFILE_ROOT }}
+        run: ./scripts/Assert-TextGenHubProductionRoot.ps1
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.13"
+      - name: Prepare isolated storage CLI
+        id: prepare
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          python -m venv $venv
+          & (Join-Path $venv 'Scripts\python.exe') -m pip install --disable-pip-version-check -e $env:GITHUB_WORKSPACE
+      - name: Plan cache-only cleanup without changes
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $python = Join-Path $venv 'Scripts\python.exe'
+          & $python -m textgenhub.cli storage cleanup --dry-run
+      - name: Remove workflow virtual environment
+        if: always() && steps.prepare.outcome == 'success'
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+
+  apply:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'cleanup-apply'
+    runs-on: [self-hosted, windows, textgenhub-production]
+    environment: storage-maintenance-approval
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify production runner and storage roots
+        shell: pwsh
+        env:
+          TEXTGENHUB_EXPECTED_RUNNER_NAME: ${{ vars.TEXTGENHUB_PRODUCTION_RUNNER_NAME }}
+          TEXTGENHUB_EXPECTED_SESSIONS_FILE: ${{ vars.TEXTGENHUB_PRODUCTION_SESSIONS_FILE }}
+          TEXTGENHUB_EXPECTED_PROFILE_ROOT: ${{ vars.TEXTGENHUB_PRODUCTION_PROFILE_ROOT }}
+        run: ./scripts/Assert-TextGenHubProductionRoot.ps1
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.13"
+      - name: Prepare isolated storage CLI
+        id: prepare
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          python -m venv $venv
+          & (Join-Path $venv 'Scripts\python.exe') -m pip install --disable-pip-version-check -e $env:GITHUB_WORKSPACE
+      - name: Require explicit repository opt-in
+        shell: pwsh
+        env:
+          APPLY_ENABLED: ${{ vars.TEXTGENHUB_STORAGE_APPLY_ENABLED }}
+        run: |
+          if ($env:APPLY_ENABLED -ne 'true') {
+            throw 'Apply is disabled. Set TEXTGENHUB_STORAGE_APPLY_ENABLED=true only after reviewing the storage policy and configuring environment reviewers.'
+          }
+      - name: Apply eligible cache-only cleanup
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $python = Join-Path $venv 'Scripts\python.exe'
+          & $python -m textgenhub.cli storage cleanup --apply
+      - name: Remove workflow virtual environment
+        if: always() && steps.prepare.outcome == 'success'
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-storage-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+
+  automatic:
+    if: github.event_name == 'schedule' && github.event.schedule == '23 9 * * *' && vars.TEXTGENHUB_STORAGE_AUTO_ENABLED == 'true' && vars.TEXTGENHUB_STORAGE_APPLY_ENABLED == 'true'
+    runs-on: [self-hosted, windows, textgenhub-production]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify production runner and storage roots
+        shell: pwsh
+        env:
+          TEXTGENHUB_EXPECTED_RUNNER_NAME: ${{ vars.TEXTGENHUB_PRODUCTION_RUNNER_NAME }}
+          TEXTGENHUB_EXPECTED_SESSIONS_FILE: ${{ vars.TEXTGENHUB_PRODUCTION_SESSIONS_FILE }}
+          TEXTGENHUB_EXPECTED_PROFILE_ROOT: ${{ vars.TEXTGENHUB_PRODUCTION_PROFILE_ROOT }}
+        run: ./scripts/Assert-TextGenHubProductionRoot.ps1
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.13"
+      - name: Run guarded cache maintenance
+        shell: pwsh
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP "textgenhub-auto-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          try {
+            python -m venv $venv
+            if ($LASTEXITCODE -ne 0) { throw 'venv failed' }
+            $python = Join-Path $venv 'Scripts\python.exe'
+            & $python -m pip install --disable-pip-version-check -e $env:GITHUB_WORKSPACE
+            if ($LASTEXITCODE -ne 0) { throw 'install failed' }
+            & $python -m textgenhub.cli storage cleanup --apply
+            if ($LASTEXITCODE -ne 0) { throw 'maintenance failed' }
+          } finally {
+            if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
+          }

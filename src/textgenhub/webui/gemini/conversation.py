@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ... import _ensure_node_deps
+from ...storage import track_generation
 
 
 class ConversationError(RuntimeError):
@@ -79,6 +80,7 @@ class Conversation:
             raise ValueError("Confirm provider availability before clearing a restriction")
         return _run("restriction-clear", "--session", str(session), "--confirm-provider-available")
 
+    @track_generation("gemini-persistent")
     def submit(self, prompt: str, request_id: str) -> dict[str, Any]:
         """Submit once and return immediately; response retrieval is separate."""
         if not prompt or not request_id:

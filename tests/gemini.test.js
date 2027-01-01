@@ -22,6 +22,16 @@ describe('Gemini shared sessions', () => {
     assert.throws(() => selectSession(data, 9));
     assert.throws(() => selectSession({ sessions: [{ index: 0, debugPort: 0 }] }));
   });
+  it('resolves an explicitly pinned retired session rather than the reused index', () => {
+    const replaced = {
+      sessions: [{ index: 0, id: 'new', debugPort: 9224, userDataDir: 'new-profile' }],
+      metadata: { retiredSessions: [{ session: {
+        index: 0, id: 'old', debugPort: 9225, userDataDir: 'old-profile',
+      } }] },
+    };
+    assert.equal(selectSession(replaced, 0, 'old').debugPort, 9225);
+    assert.throws(() => selectSession(replaced, 0, 'missing'));
+  });
   it('rejects invalid input before opening a browser', async () => {
     await assert.rejects(askGemini('  '), /prompt/i);
     await assert.rejects(askGemini('hello', { session: -1 }), /session/);

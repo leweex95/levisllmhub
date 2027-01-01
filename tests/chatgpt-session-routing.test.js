@@ -41,6 +41,16 @@ describe('ChatGPT session routing and idle recovery', function () {
       assert.equal(result.lock.releaseIfSafe(),true);
     } finally { held.releaseIfSafe(); }
   });
+
+  it('can lock a retired session by stable ID when its numeric index is active again', async () => {
+    const base=path.join(dir,'sessions.json');
+    const current={index:0,id:'new-session',debugPort:19011};
+    const retired={index:0,id:'old-session',debugPort:19012};
+    const result=await routing.acquireSessionLock([current,retired],retired,base);
+    assert.equal(result.session.id,'old-session');
+    assert.equal(result.rerouted,false);
+    assert.equal(result.lock.releaseIfSafe(),true);
+  });
   it('archives an idle dead-owner uncertain journal only with a free port', async () => {
     const server=net.createServer();
     await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});

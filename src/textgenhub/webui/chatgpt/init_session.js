@@ -2,10 +2,12 @@
 import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
+import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 
-import { connectToExistingChrome, ensureLoggedIn, launchControlledChromium } from './lib/index.js';
+import { ensureLoggedIn, launchControlledChromium } from './lib/index.js';
 import { pickAvailablePort } from './lib/available-port.js';
+import { atomicJson, initializeSession } from './lib/session-lifecycle.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,7 +27,9 @@ function getDefaultUserDataDir() {
   }
 
   if (process.platform === 'win32') {
-    return path.join('C:\\Users', process.env.USERNAME || 'Default', 'AppData', 'Local', 'chromium-chatgpt-sessions');
+    return path.join(process.env.LOCALAPPDATA ||
+      path.join('C:\\Users', process.env.USERNAME || 'Default', 'AppData', 'Local'),
+    'chromium-chatgpt-sessions');
   }
 
   return path.join(process.env.HOME || '/tmp', '.config', 'chromium-chatgpt-sessions');
@@ -33,7 +37,9 @@ function getDefaultUserDataDir() {
 
 function getCentralSessionsDir() {
   if (process.platform === 'win32') {
-    return path.join('C:\\Users', process.env.USERNAME || 'Default', 'AppData', 'Local', 'chromium-chatgpt-sessions');
+    return path.join(process.env.LOCALAPPDATA ||
+      path.join('C:\\Users', process.env.USERNAME || 'Default', 'AppData', 'Local'),
+    'chromium-chatgpt-sessions');
   }
 
   return path.join(process.env.HOME || '/tmp', '.config', 'chromium-chatgpt-sessions');
@@ -55,11 +61,11 @@ function loadSessions() {
           if (!fs.existsSync(sessionsDir)) {
             fs.mkdirSync(sessionsDir, { recursive: true });
           }
-          fs.copyFileSync(localPath, sessionsPath);
-          // Rename local to avoid confusion
+          const legacy = JSON.parse(fs.readFileSync(localPath, 'utf8'));
+          saveSessions(legacy);
           fs.renameSync(localPath, localPath + '.migrated');
           console.error(`[INFO] Migrated local sessions.json from ${localPath} to ${sessionsPath}`);
-          return JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+          return legacy;
         } catch (e) {
           console.error(`[WARNING] Failed to migrate local sessions.json: ${e.message}`);
         }
@@ -92,7 +98,7 @@ function loadSessions() {
         session_cursor: 0
       }
     };
-    fs.writeFileSync(sessionsPath, JSON.stringify(bootstrap, null, 2), 'utf-8');
+    saveSessions(bootstrap);
     return bootstrap;
   }
 
@@ -102,7 +108,7 @@ function loadSessions() {
 function saveSessions(data) {
   data.metadata = data.metadata || {};
   data.metadata.last_updated = new Date().toISOString();
-  fs.writeFileSync(getSessionsFilePath(), JSON.stringify(data, null, 2), 'utf-8');
+  atomicJson(getSessionsFilePath(), data);
 }
 
 function promptEnter(message) {
@@ -153,79 +159,47 @@ function parseArgs() {
 
 (async function main() {
   const { index: requestedIndex } = parseArgs();
-  const sessionsData = loadSessions();
-  sessionsData.sessions = sessionsData.sessions || [];
+  const sessionsPath = getSessionsFilePath();
+  const result = await initializeSession({
+    sessionsPath,
+    requestedIndex,
+    ensureRegistry: loadSessions,
+    createCandidate: async (index, registeredSessions) => {
+      const debugPort = await pickAvailablePort(registeredSessions, sessionsPath);
+      const id = `chatgpt-session-${Date.now()}-${randomUUID()}`;
+      const userDataDir = path.join(getCentralSessionsDir(), id);
+      const now = new Date().toISOString();
+      const session = {
+        index,
+        id,
+        debugPort,
+        userDataDir,
+        createdAt: now,
+        lastUsed: now,
+        loginStatus: 'unknown',
+        provider: 'chatgpt',
+      };
+      return {
+        session,
+        launch: () => launchControlledChromium({ userDataDir, debugPort, headless: false }),
+      };
+    },
+    authenticate: async (page) => {
+      console.log('[INFO] A Chrome window should be open for this candidate session.');
+      console.log('[INFO] Sign in to the intended ChatGPT account in that window.');
+      console.log('[INFO] The existing registered session remains available until authentication succeeds.');
+      await promptEnter('Press Enter once you completed login (or just wait)... ');
+      await waitForLogin(page, 15 * 60);
+    },
+  });
 
-  const usedIndexes = new Set(sessionsData.sessions.map((s) => s.index));
-  const registeredSessions = [...sessionsData.sessions];
-  let nextIndex;
-
-  if (requestedIndex !== null) {
-    // If a specific index is requested, use it (will overwrite if exists)
-    nextIndex = requestedIndex;
-    // Remove existing session with this index if it exists
-    sessionsData.sessions = sessionsData.sessions.filter((s) => s.index !== requestedIndex);
-  } else {
-    // Auto-assign next available index
-    nextIndex = 0;
-    while (usedIndexes.has(nextIndex)) {
-      nextIndex++;
-    }
+  console.log(`[INFO] Session ${result.session.index} authenticated and registered.`);
+  if (result.replaced) {
+    console.log('[INFO] The previous profile is retained for existing conversations and recovery.');
   }
-
-  const debugPort = await pickAvailablePort(registeredSessions, getSessionsFilePath());
-  const id = `chatgpt-session-${Date.now()}`;
-  const centralDir = getCentralSessionsDir();
-  const userDataDir = path.join(centralDir, id);
-
-  const now = new Date().toISOString();
-  const newSession = {
-    index: nextIndex,
-    id,
-    debugPort,
-    userDataDir,
-    createdAt: now,
-    lastUsed: now,
-    loginStatus: 'unknown',
-    provider: 'chatgpt'
-  };
-
-  sessionsData.sessions.push(newSession);
-  sessionsData.default_session = sessionsData.default_session ?? 0;
-  sessionsData.metadata = sessionsData.metadata || { created: now, session_cursor: 0 };
-  sessionsData.metadata.last_active_session_index = nextIndex;
-  sessionsData.metadata.session_cursor = (sessionsData.metadata.session_cursor || 0) + 1;
-  saveSessions(sessionsData);
-
-  console.log(`[INFO] Created session index ${nextIndex}`);
-  console.log(`[INFO] userDataDir: ${userDataDir}`);
-  console.log(`[INFO] debugPort: ${debugPort}`);
-
-  // Launch browser for login.
-  const { browser, page } = await launchControlledChromium({ userDataDir, debugPort, headless: false });
-
-  console.log('[INFO] A Chrome window should be open for this session.');
-  console.log('[INFO] Please log in to ChatGPT in that window.');
-  console.log('[INFO] This script will auto-detect login, or you can press Enter to force a re-check.');
-
-  // Give the user a chance to speed things up.
-  await promptEnter('Press Enter once you completed login (or just wait)... ');
-
-  await waitForLogin(page, 15 * 60);
-
-  // Update login status.
-  const updated = loadSessions();
-  const session = updated.sessions.find((s) => s.index === nextIndex);
-  if (session) {
-    session.loginStatus = 'logged_in';
-    session.lastUsed = new Date().toISOString();
-    updated.metadata.last_active_session_index = nextIndex;
-    saveSessions(updated);
+  if (result.retirementTrackingIncomplete) {
+    console.warn('[WARNING] Session replacement committed, but retirement bookkeeping is incomplete; the prior profile remains protected.');
   }
-
-  console.log('[INFO] Login detected. Session is ready and will be kept open.');
-  console.log('[INFO] You can now run: poetry run textgenhub chatgpt --prompt "..." --session ' + nextIndex);
-
-  // Intentionally do not close the browser.
-  await browser.disconnect();
+  console.log('[INFO] You can now run: poetry run textgenhub chatgpt --prompt "..." --session ' +
+    result.session.index);
 })();

@@ -8,6 +8,7 @@ import { cleanupBrowser } from './lib/browser-cleanup.js';
 import { classifyBrowserFailure } from './lib/errors.js';
 import { selectChatGPTModel, validateModelSelection } from './lib/model-selection.js';
 import { readConversationScope, writeConversationScope, prepareFreshChat, prepareScopedChat, verifyScopedResponse } from './lib/conversation-scope.js';
+import { atomicJson, resolveSession } from './lib/session-lifecycle.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,7 +29,9 @@ function getDefaultUserDataDir() {
   }
 
   if (process.platform === 'win32') {
-    return path.join('C:\\Users', process.env.USERNAME || 'Default', 'AppData', 'Local', 'chromium-chatgpt-sessions');
+    return path.join(process.env.LOCALAPPDATA ||
+      path.join('C:\\Users', process.env.USERNAME || 'Default', 'AppData', 'Local'),
+    'chromium-chatgpt-sessions');
   }
 
   return path.join(process.env.HOME || '/tmp', '.config', 'chromium-chatgpt-sessions');
@@ -36,7 +39,9 @@ function getDefaultUserDataDir() {
 
 function getCentralSessionsDir() {
   if (process.platform === 'win32') {
-    return path.join('C:\\Users', process.env.USERNAME || 'Default', 'AppData', 'Local', 'chromium-chatgpt-sessions');
+    return path.join(process.env.LOCALAPPDATA ||
+      path.join('C:\\Users', process.env.USERNAME || 'Default', 'AppData', 'Local'),
+    'chromium-chatgpt-sessions');
   }
 
   return path.join(process.env.HOME || '/tmp', '.config', 'chromium-chatgpt-sessions');
@@ -102,10 +107,21 @@ function loadSessions() {
   return JSON.parse(fs.readFileSync(sessionsPath, 'utf-8'));
 }
 
-function saveSessions(data) {
-  data.metadata = data.metadata || {};
-  data.metadata.last_updated = new Date().toISOString();
-  fs.writeFileSync(getSessionsFilePath(), JSON.stringify(data, null, 2), 'utf-8');
+async function updateSession(sessionId, update) {
+  const file = getSessionsFilePath();
+  const lock = await takeLock(file + '.registry-write.lock');
+  try {
+    const data = loadSessions();
+    const session = (data.sessions || []).find(item => item.id === sessionId);
+    if (!session) return false;
+    update(session, data);
+    data.metadata = data.metadata || {};
+    data.metadata.last_updated = new Date().toISOString();
+    atomicJson(file, data);
+    return true;
+  } finally {
+    lock.releaseIfSafe();
+  }
 }
 
 function getSessionByIndex(data, index) {
@@ -360,13 +376,20 @@ function parseArgs() {
     if (scope && sessionIndex !== null && sessionIndex !== scope.sessionIndex) {
       throw new Error('Scoped conversation session mismatch');
     }
-    const preferredSession = resolveSessionIndex(sessionsData, scope?.sessionIndex ?? sessionIndex);
-    if (preferredSession === null || !getSessionByIndex(sessionsData, preferredSession)) {
+    const legacyScopeSessionId = scope && sessionsData.metadata?.legacyScopeSessionAliases?.[String(scope.sessionIndex)];
+    const scopedSession = scope
+      ? resolveSession(sessionsData, scope.sessionIndex, scope.sessionId || legacyScopeSessionId || null)
+      : null;
+    const preferredSession = scopedSession || resolveSessionIndex(sessionsData, sessionIndex);
+    if (preferredSession === null || (!scopedSession && !getSessionByIndex(sessionsData, preferredSession))) {
       throw new Error('Configured ChatGPT session not found');
     }
     // Never move a bound conversation or a close/delete operation to another account.
     const { session: selectedSession, lock, rerouted } = await acquireSessionLock(
-      sessionsData.sessions, preferredSession, getSessionsFilePath(),
+      scope
+        ? [...sessionsData.sessions, ...(sessionsData.metadata?.retiredSessions || []).map(record => record?.session).filter(Boolean)]
+        : sessionsData.sessions,
+      preferredSession, getSessionsFilePath(),
       { allowFallback: Boolean(prompt && !scopeFile && !deleteConversationId && !closeBrowser) }
     );
     const targetSession = selectedSession.index;
@@ -466,14 +489,12 @@ function parseArgs() {
       attemptLock.mark('deletion_uncertain');
       await page.goto('https://chatgpt.com/c/' + deleteConversationId, { waitUntil: 'networkidle2' });
       await deleteConversation(page, deleteConversationId);
-      const updated = loadSessions();
-      const entry = getSessionByIndex(updated, targetSession);
-      if (entry && (entry.lastConversationId === deleteConversationId ||
-          extractConversationFromUrl(entry.lastConversationUrl || '') === deleteConversationId)) {
+      await updateSession(selectedSession.id, (entry) => {
+        if (entry.lastConversationId !== deleteConversationId &&
+            extractConversationFromUrl(entry.lastConversationUrl || '') !== deleteConversationId) return false;
         entry.lastConversationId = null;
         entry.lastConversationUrl = null;
-        saveSessions(updated);
-      }
+      });
       attemptLock.mark('finished');
       console.log(JSON.stringify({ event: 'chat_deleted', conversationId: deleteConversationId, response: '' }));
       if (closeBrowser) await browser.close();
@@ -508,13 +529,10 @@ function parseArgs() {
       await prepareFreshChat(page, priorConversationIds);
       // If we just launched, ensure we clear any stale conversation state from the session data
       if (browserLaunched) try {
-        const updated = loadSessions();
-        const sessionToUpdate = getSessionByIndex(updated, targetSession);
-        if (sessionToUpdate) {
+        await updateSession(selectedSession.id, (sessionToUpdate) => {
           sessionToUpdate.lastConversationUrl = null;
           sessionToUpdate.lastConversationId = null;
-          saveSessions(updated);
-        }
+        });
       } catch {
         // ignore
       }
@@ -542,7 +560,9 @@ function parseArgs() {
     attemptLock.mark('response_observed');
     if (scopeFile) {
       const conversationId = verifyScopedResponse(page.url(), scopedConversation, priorConversationIds);
-      writeConversationScope(scopeFile, { sessionIndex: targetSession, conversationId });
+      writeConversationScope(scopeFile, {
+        sessionIndex: targetSession, sessionId: selectedSession.id, conversationId
+      });
     }
 
     if (deleteChat) {
@@ -561,12 +581,9 @@ function parseArgs() {
     stage = 'completion';
     // Persist conversation URL and session usage.
     try {
-      const updated = loadSessions();
-      const sessionToUpdate = getSessionByIndex(updated, targetSession);
-      if (sessionToUpdate) {
+      await updateSession(selectedSession.id, (sessionToUpdate, updated) => {
         sessionToUpdate.lastUsed = new Date().toISOString();
         sessionToUpdate.loginStatus = 'logged_in';
-
         const url = page.url();
         const conversationId = extractConversationFromUrl(url);
         if (scopeFile) {
@@ -581,8 +598,7 @@ function parseArgs() {
 
         updated.metadata = updated.metadata || {};
         updated.metadata.last_active_session_index = targetSession;
-        saveSessions(updated);
-      }
+      });
     } catch {
       // ignore persistence errors
     }
