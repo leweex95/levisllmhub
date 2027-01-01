@@ -235,33 +235,64 @@ def _registry() -> tuple[dict[str, Any] | None, list[str]]:
                 not _safe_components(file, Path(file.anchor))):
             return None, ["registry_is_link_or_junction"]
         data = json.loads(file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None, ["registry_sessions_invalid"]
         sessions = data.get("sessions")
         if not isinstance(sessions, list):
             return None, ["registry_sessions_invalid"]
     except (OSError, ValueError, TypeError):
         return None, ["registry_unreadable"]
 
+    if not isinstance(data, dict):
+        return None, ["registry_sessions_invalid"]
+    metadata = data.get("metadata", {})
+    if not isinstance(metadata, dict):
+        return None, ["registry_metadata_invalid"]
+    retired = metadata.get("retiredSessions", [])
+    if not isinstance(retired, list):
+        errors.append("retirement_metadata_invalid")
+        retired = []
+    for key in ("retiredSessionAliases", "legacyScopeSessionAliases"):
+        aliases = metadata.get(key, {})
+        if not isinstance(aliases, dict) or any(
+            not isinstance(k, str) or not k or not isinstance(v, str) or not v
+            for k, v in aliases.items()
+        ):
+            errors.append("retirement_aliases_invalid")
+
     indexes: set[int] = set()
     ports: set[int] = set()
     paths: set[str] = set()
-    for session in sessions:
+    ids: set[str] = set()
+    records = [(s, False) for s in sessions] + [
+        (r.get("session") if isinstance(r, dict) else None, True) for r in retired
+    ]
+    for session, is_retired in records:
         if not isinstance(session, dict):
-            errors.append("invalid_session_entry")
+            errors.append("retirement_metadata_invalid" if is_retired else "invalid_session_entry")
             continue
-        index, port, user_data = session.get("index"), session.get("debugPort"), session.get("userDataDir")
-        if not isinstance(index, int) or index < 0:
+        index, port, user_data, identity = (
+            session.get("index"), session.get("debugPort"), session.get("userDataDir"), session.get("id")
+        )
+        if type(index) is not int or index < 0:
             errors.append("invalid_session_index")
-        elif index in indexes:
-            errors.append("duplicate_session_index")
-        else:
+        elif not is_retired:
+            if index in indexes:
+                errors.append("duplicate_session_index")
             indexes.add(index)
-        if not isinstance(port, int) or not 1 <= port <= 65535:
+        if type(port) is not int or not 1 <= port <= 65535:
             errors.append("invalid_debug_port")
         elif port in ports:
             errors.append("duplicate_debug_port")
         else:
             ports.add(port)
-        if not isinstance(user_data, str) or not user_data:
+        if not isinstance(identity, str) or not identity:
+            errors.append("invalid_session_id")
+        elif identity in ids:
+            errors.append("duplicate_session_id")
+        else:
+            ids.add(identity)
+        if not isinstance(user_data, str) or not user_data or not Path(user_data).is_absolute():
             errors.append("invalid_profile_path")
             continue
         try:
@@ -271,7 +302,110 @@ def _registry() -> tuple[dict[str, Any] | None, list[str]]:
             paths.add(normalized)
         except (OSError, ValueError):
             errors.append("invalid_profile_path")
+    for key in ("retiredSessionAliases", "legacyScopeSessionAliases"):
+        aliases = metadata.get(key, {})
+        if isinstance(aliases, dict) and any(
+            not isinstance(v, str) or v not in ids for v in aliases.values()
+        ):
+            errors.append("retirement_alias_target_unknown")
     return data, sorted(set(errors))
+
+
+
+def _retired_references(data: dict[str, Any] | None) -> tuple[set[str], bool]:
+    """Collect durable references. Unreadable/legacy identities prevent a negative claim."""
+    metadata = (data or {}).get("metadata", {})
+    if not isinstance(metadata, dict):
+        return set(), True
+    references: set[str] = set()
+    ambiguous = False
+    known = {}
+    for session in (data or {}).get("sessions", []):
+        if isinstance(session, dict) and isinstance(session.get("id"), str):
+            known[session["id"]] = session.get("index")
+    retired = metadata.get("retiredSessions", [])
+    for record in retired if isinstance(retired, list) else []:
+        session = record.get("session") if isinstance(record, dict) else None
+        if isinstance(session, dict) and isinstance(session.get("id"), str):
+            known[session["id"]] = session.get("index")
+    for key in ("retiredSessionAliases", "legacyScopeSessionAliases"):
+        aliases = metadata.get(key, {})
+        if not isinstance(aliases, dict):
+            ambiguous = True
+            continue
+        for value in aliases.values():
+            if isinstance(value, str) and value:
+                references.add(value)
+            else:
+                ambiguous = True
+    state = _session_file().parent
+    files = (
+        Path(os.environ.get("TEXTGENHUB_CONVERSATIONS", state / "conversations.json")),
+        Path(os.environ.get("TEXTGENHUB_GEMINI_CONVERSATIONS", state / "gemini-conversations.json")),
+    )
+    for file in files:
+        try:
+            if not _safe_components(file, Path(file.anchor)):
+                ambiguous = True
+                continue
+            try:
+                info = file.lstat()
+            except FileNotFoundError:
+                continue  # Both registries are optional until a conversation is created.
+            if _is_reparse(file, info) or not stat.S_ISREG(info.st_mode):
+                ambiguous = True
+                continue
+            registry = json.loads(file.read_text(encoding="utf-8"))
+            if not isinstance(registry, dict) or not isinstance(registry.get("conversations"), dict):
+                ambiguous = True
+                continue
+            tabs = registry.get("managedTabs", {})
+            if not isinstance(tabs, dict):
+                ambiguous = True
+                continue
+            for record in (*registry["conversations"].values(), *tabs.values()):
+                if not isinstance(record, dict):
+                    ambiguous = True
+                    continue
+                identity = record.get("sessionId")
+                if isinstance(identity, str) and identity:
+                    references.add(identity)
+                    if identity not in known or record.get("session") != known[identity]:
+                        ambiguous = True
+                else:
+                    # An index alone may refer to a retired session or its replacement.
+                    ambiguous = True
+        except (OSError, ValueError, TypeError):
+            ambiguous = True
+    return references, ambiguous
+
+
+def _retirement_status(record: dict[str, Any], references: set[str], ambiguous: bool) -> tuple[str, list[str]]:
+    session = record["session"]
+    reasons: list[str] = []
+    identity = session.get("id")
+    referenced = bool(session.get("lastConversationId") or session.get("lastConversationUrl") or
+                      (isinstance(identity, str) and identity in references))
+    if referenced:
+        reasons.append("conversation_reference_present")
+    if (record.get("retirementJournalState") != "committed" or
+            not isinstance(record.get("retirementJournalId"), str) or not record["retirementJournalId"]):
+        reasons.append("retirement_journal_unresolved")
+    try:
+        retired_at = datetime.fromisoformat(record["retiredAt"].replace("Z", "+00:00"))
+        due = datetime.fromisoformat(record["retentionEligibleAt"].replace("Z", "+00:00"))
+        if retired_at.tzinfo is None or due.tzinfo is None or due < retired_at:
+            raise ValueError("invalid retirement interval")
+        if datetime.now(timezone.utc) < due:
+            reasons.append("retention_period_not_elapsed")
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+        reasons.append("retirement_timestamp_invalid")
+    if ambiguous:
+        reasons.append("conversation_reference_inventory_ambiguous")
+    uncertain = ambiguous or any(reason in reasons for reason in (
+        "retirement_journal_unresolved", "retirement_timestamp_invalid"
+    ))
+    return ("referenced" if referenced else "ambiguous" if uncertain else "unreferenced"), reasons
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -286,16 +420,24 @@ def _candidate_cache_dirs(profile: Path) -> list[dict[str, Any]]:
     candidates = []
     for relative in _CACHE_DIRS:
         target = profile / relative
-        if not target.exists():
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
             continue
-        if not _safe_components(target, profile):
+        except OSError:
+            info = None
+        if (info is None or _is_reparse(target, info) or not stat.S_ISDIR(info.st_mode)
+                or not _safe_components(target, profile)):
             candidates.append({
                 "path": str(target),
                 "ownership": "registered_profile_cache",
                 "eligible": False,
-                "exclusion_reasons": ["unsafe_path_or_reparse_point"],
+                "exclusion_reasons": ["unsafe_or_unreadable_cache"],
                 "logical_bytes": None,
                 "allocated_bytes": None,
+                "complete": False,
+                "inventory_complete": False,
+                "allocated_size_complete": False,
             })
             continue
         size = _scan_tree(target)
@@ -396,7 +538,8 @@ def _quiescence(
                 if name == ".textgenhub-storage-maintenance.lock":
                     try:
                         owner = json.loads(Path(entry.path).read_text(encoding="utf-8"))
-                        maintenance_lock = owner.get("operation_id") != ignored_maintenance_operation
+                        maintenance_lock = (not ignored_maintenance_operation or
+                                            owner.get("operation_id") != ignored_maintenance_operation)
                     except (OSError, ValueError, AttributeError):
                         maintenance_lock = True
                 if (name == ".textgenhub-storage-maintenance.lock" or
@@ -521,6 +664,7 @@ def inspect_storage(
     registered_cache_total: dict[str, list[dict[str, Any]]] = {}
     profile_root_safe = profile_root.exists() and _safe_components(profile_root, profile_root.parent)
     if profile_root.exists() and not profile_root_safe:
+        registry_errors = sorted(set(registry_errors + ["profile_root_unsafe"]))
         entries.append(_entry(profile_root, "managed_profile_root", None,
                               reasons=["root_is_link_or_junction"]))
     elif profile_root.exists():
@@ -535,6 +679,7 @@ def inspect_storage(
             try:
                 info = child.stat(follow_symlinks=False)
             except OSError:
+                registry_errors = sorted(set(registry_errors + ["profile_inventory_incomplete"]))
                 profile_report.append({
                     "path": str(path), "ownership": "unknown", "logical_bytes": None,
                     "allocated_bytes": None, "size_complete": False, "eligible": False,
@@ -542,6 +687,7 @@ def inspect_storage(
                 })
                 continue
             if _is_reparse(path, info):
+                registry_errors = sorted(set(registry_errors + ["profile_inventory_incomplete"]))
                 profile_report.append({
                     "path": str(path), "ownership": "unknown", "logical_bytes": None,
                     "allocated_bytes": None, "size_complete": False, "eligible": False,
@@ -596,8 +742,10 @@ def inspect_storage(
                 else:
                     cache_reasons = ["cache_budget_not_exceeded"]
                 for cache in cache_dirs:
+                    cache["profile_inventory_complete"] = bool(scan["complete"] and scan["allocated_complete"])
                     cache["eligible"] = bool(
-                        cache["complete"] and not registry_errors and quiescence["verified"]
+                        cache["complete"] and cache["profile_inventory_complete"]
+                        and not registry_errors and quiescence["verified"]
                         and total > _cache_budget_bytes()
                     )
                     cache["exclusion_reasons"] = [] if cache["eligible"] else (
@@ -608,50 +756,51 @@ def inspect_storage(
             if not is_retired:
                 entries.append(report)
 
-    # Retired profiles are kept separate from historical unregistered directories.
-    retired = (data or {}).get("metadata", {}).get("retiredSessions", [])
+    # A durable reference can be established from either provider, aliases or
+    # the retired session itself. Unknown identities prevent a negative claim.
+    references, references_ambiguous = _retired_references(data)
+    references_ambiguous = references_ambiguous or bool(registry_errors)
+    metadata = (data or {}).get("metadata", {})
+    retired_records = metadata.get("retiredSessions", [])
+    if isinstance(retired_records, list) and retired_records:
+        for record in retired_records:
+            if not isinstance(record, dict) or not isinstance(record.get("session"), dict):
+                registry_errors = sorted(set(registry_errors + ["retirement_metadata_ambiguous"]))
+                break
+            _, retirement_reasons = _retirement_status(record, references, references_ambiguous)
+            if any(reason in retirement_reasons for reason in (
+                "retirement_journal_unresolved", "retirement_timestamp_invalid",
+                "conversation_reference_inventory_ambiguous",
+            )):
+                registry_errors = sorted(set(registry_errors + ["retirement_metadata_ambiguous"]))
+                break
+    retired = (data or {}).get("metadata", {})
+    retired = retired.get("retiredSessions", []) if isinstance(retired, dict) else []
     if not isinstance(retired, list):
         retired = []
     for record in retired:
         if not isinstance(record, dict) or not isinstance(record.get("session"), dict):
             continue
         session = record["session"]
-        try:
-            path = Path(session["userDataDir"])
-        except (KeyError, TypeError):
+        user_data = session.get("userDataDir")
+        if not isinstance(user_data, str) or not user_data:
             continue
-        reasons = []
-        if record.get("retirementJournalState") != "committed":
-            reasons.append("retirement_journal_unresolved")
-        if record.get("retentionEligibleAt"):
-            try:
-                due = datetime.fromisoformat(record["retentionEligibleAt"].replace("Z", "+00:00"))
-                if datetime.now(timezone.utc) < due:
-                    reasons.append("retention_period_not_elapsed")
-            except (TypeError, ValueError):
-                reasons.append("retention_timestamp_invalid")
-        else:
-            reasons.append("retention_timestamp_missing")
-        if session.get("lastConversationId") or session.get("lastConversationUrl"):
-            reasons.append("conversation_reference_present")
-        aliases = (data or {}).get("metadata", {}).get("retiredSessionAliases", {})
-        if isinstance(aliases, dict) and session.get("id") in aliases.values():
-            reasons.append("persistent_conversation_alias_present")
+        path = Path(user_data)
+        status, reasons = _retirement_status(record, references, references_ambiguous)
         if not _inside(path, profile_root):
             reasons.append("profile_outside_managed_root")
         if not _safe_components(path, profile_root):
             reasons.append("unsafe_path_or_reparse_point")
         report = _entry(path, "tracked_retired_session_profile",
                         _scan_tree(path) if path.exists() and _safe_components(path, profile_root) else None,
-                        reasons=reasons or ["requires_manual_retirement_review"])
+                        reasons=reasons)
         report.update({
             "session_index": session.get("index"),
             "session_id": session.get("id"),
+            "reference_status": status,
             "retired_at": record.get("retiredAt"),
             "retention_eligible_at": record.get("retentionEligibleAt"),
         })
-        # Whole-profile removal is intentionally not automated; only the cache
-        # candidates above can be applied without destroying authentication/data.
         report["eligible"] = False
         report["exclusion_reasons"] = sorted(set(report["exclusion_reasons"] + ["profile_deletion_requires_explicit_review"]))
         entries.append(report)
@@ -701,6 +850,8 @@ def inspect_storage(
     if free_bytes is not None and free_bytes < _min_free_bytes():
         warnings.append("free_space_below_configured_minimum")
 
+    # Root/child enumeration may discover errors after the initial check.
+    quiescence = _quiescence(data, registry_errors, profiles, ignored_maintenance_operation)
     candidates = [item for group in registered_cache_total.values() for item in group]
     selected: list[dict[str, Any]] = []
     budget = _cache_budget_bytes()
@@ -727,11 +878,14 @@ def inspect_storage(
         else:
             item["selected_by_cache_budget"] = True
             item["eligible"] = bool(
-                item.get("complete") and not registry_errors and quiescence["verified"]
+                item.get("complete") and item.get("profile_inventory_complete")
+                and not registry_errors and quiescence["verified"]
             )
             if not item["eligible"]:
+                inventory_reasons = ([] if item.get("profile_inventory_complete") else
+                                     ["profile_size_incomplete_or_reparse"])
                 item["exclusion_reasons"] = sorted(set(
-                    item.get("exclusion_reasons", []) + registry_errors + quiescence["reasons"]
+                    item.get("exclusion_reasons", []) + registry_errors + quiescence["reasons"] + inventory_reasons
                 ))
 
     return {
@@ -871,7 +1025,18 @@ def _active_lock_reasons(directory: Path) -> list[str]:
     return sorted(set(reasons))
 
 
-def _delete_cache_targets(manifest: dict[str, Any]) -> dict[str, Any]:
+def _owns_maintenance(operation_id: str) -> bool:
+    try:
+        path = _lock_file()
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or _is_reparse(path, info) or info.st_size > 8192:
+            return False
+        return json.loads(path.read_text(encoding="utf-8")).get("operation_id") == operation_id
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _delete_cache_targets(manifest: dict[str, Any], operation_id: str) -> dict[str, Any]:
     chosen = [
         item for item in manifest["cache_cleanup_candidates"]
         if item.get("selected_by_cache_budget") and item.get("eligible")
@@ -883,34 +1048,40 @@ def _delete_cache_targets(manifest: dict[str, Any]) -> dict[str, Any]:
         before_free = shutil.disk_usage(disk_path).free
     except OSError:
         before_free = None
-    deleted = 0
-    estimated = 0
-    errors = 0
+    deleted = estimated = errors = 0
     for item in chosen:
         target = Path(item["path"])
-        # Revalidate containment, every parent component, and the complete tree
-        # immediately before deletion. Refuse rather than following reparse points.
         try:
-            registered_paths = {
-                os.path.normcase(os.path.abspath(s["userDataDir"]))
-                for s in (_registry()[0] or {}).get("sessions", [])
-                if isinstance(s, dict) and isinstance(s.get("userDataDir"), str)
-            }
-            # Candidate paths are exactly Default/<allowlisted-cache>.
-            if not any(os.path.normcase(os.path.abspath(target)) ==
-                       os.path.normcase(os.path.abspath(Path(p) / rel))
-                       for p in registered_paths for rel in _CACHE_DIRS):
+            # Recompute registry, complete inventories, budgets, locks, listeners
+            # and process evidence for EACH target. Never trust a stale plan.
+            if not _owns_maintenance(operation_id):
                 errors += 1
                 continue
-            if not _safe_components(target, _profile_root()):
+            fresh = inspect_storage(cleanup_plan=True, ignored_maintenance_operation=operation_id)
+            if not fresh["quiescence"]["verified"] or _active_lock_reasons(_session_file().parent):
                 errors += 1
                 continue
+            normalized = os.path.normcase(os.path.abspath(target))
+            candidate = next((entry for entry in fresh["cache_cleanup_candidates"]
+                              if os.path.normcase(os.path.abspath(entry["path"])) == normalized
+                              and entry.get("eligible") and entry.get("selected_by_cache_budget")), None)
+            if candidate is None or not _safe_components(target, _profile_root()):
+                errors += 1
+                continue
+            before = target.lstat()
             current = _scan_tree(target)
-            if not current["complete"]:
+            after = target.lstat()
+            if (not current["complete"] or not current["allocated_complete"]
+                    or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+                    or not _safe_components(target, _profile_root())
+                    or not _owns_maintenance(operation_id)
+                    or _active_lock_reasons(_session_file().parent)):
                 errors += 1
                 continue
-            estimated += current.get("allocated_bytes") or current["logical_bytes"]
+            # Cooperating generators cannot start while the marker is held.
+            # Non-cooperating writers can still race filesystem operations.
             shutil.rmtree(target)
+            estimated += current.get("allocated_bytes") or current["logical_bytes"]
             deleted += 1
         except OSError:
             errors += 1
@@ -996,7 +1167,7 @@ def cleanup_storage(*, apply: bool = False) -> dict[str, Any]:
             os.close(fd)
         os.replace(temp, lock)
         identity = (lock.stat().st_dev, lock.stat().st_ino)
-        result = _delete_cache_targets(manifest)
+        result = _delete_cache_targets(manifest, operation_id)
         manifest.update(mode="apply", applied=True, cleanup_result=result)
         return manifest
     finally:
@@ -1132,19 +1303,49 @@ _generation_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
 
 
 @contextmanager
+def _generation_operation():
+    """Publish a lock before checking maintenance a second time.
+
+    Maintenance publishes its marker before scanning operation locks. Either
+    side therefore observes the other when both start concurrently.
+    """
+    state_dir = _session_file().parent
+    if not _safe_components(state_dir, Path(state_dir.absolute().anchor)):
+        raise RuntimeError("Unsafe TextGenHub state directory")
+    state_dir.mkdir(parents=True, exist_ok=True)
+    marker = _lock_file()
+    def check_marker():
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return
+        raise RuntimeError("TextGenHub storage maintenance is in progress")
+    check_marker()
+    lock = state_dir / f"generation.{os.getpid()}.{uuid.uuid4().hex}.lock"
+    identity = _write_lock(lock, {"operation": "generation", "pid": os.getpid()}, create=True)
+    try:
+        check_marker()
+        yield
+    finally:
+        try:
+            info = lock.lstat()
+            if (info.st_dev, info.st_ino) == identity:
+                lock.unlink()
+        except FileNotFoundError:
+            pass
+
+
+@contextmanager
 def generation_storage(provider: str):
     """Track only the outer call when public providers delegate to each other."""
     depth = _generation_depth.get()
     token = _generation_depth.set(depth + 1)
-    if depth:
-        try:
-            yield
-        finally:
-            _generation_depth.reset(token)
-        return
     try:
-        with GenerationStorageCheck(provider):
+        if depth:
             yield
+        else:
+            with _generation_operation(), GenerationStorageCheck(provider):
+                yield
     finally:
         _generation_depth.reset(token)
 

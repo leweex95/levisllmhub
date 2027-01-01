@@ -49,6 +49,10 @@ describe('transactional session replacement', function () {
   });
 
   it('pins existing provider conversations and scopes to the retired profile identity', async () => {
+    const oldProfile = path.join(dir, 'profile-old');
+    const authFile = path.join(oldProfile, 'Default', 'Cookies');
+    fs.mkdirSync(path.dirname(authFile), { recursive: true });
+    fs.writeFileSync(authFile, 'synthetic authentication sentinel');
     const result = await lifecycle.initializeSession({
       sessionsPath,
       requestedIndex: 0,
@@ -64,6 +68,7 @@ describe('transactional session replacement', function () {
     });
 
     assert.equal(result.replaced, true);
+    assert.equal(fs.readFileSync(authFile, 'utf8'), 'synthetic authentication sentinel');
     const data = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
     assert.equal(data.sessions[0].id, 'new-session');
     assert.equal(data.metadata.retiredSessions[0].session.id, 'old-session');
@@ -99,6 +104,92 @@ describe('transactional session replacement', function () {
     assert.equal(JSON.parse(fs.readFileSync(sessionsPath, 'utf8')).sessions[0].id, 'old-session');
     assert.equal(JSON.parse(fs.readFileSync(chatPath, 'utf8')).conversations.chat.sessionId, undefined);
   });
+
+  for (const boundary of [
+    'journal:created', 'journal:authenticated', 'journal:prepared',
+    'conversation:chatgpt', 'conversation:gemini', 'sessions:installed',
+    'journal:registered', 'sessions:retired', 'journal:committed',
+  ].flatMap(step => [step + ':temp', step])) {
+    it('recovers after process death at ' + boundary, async () => {
+      const { spawnSync } = require('node:child_process');
+      const moduleUrl = require('node:url').pathToFileURL(
+        path.resolve(__dirname, '../src/textgenhub/webui/chatgpt/lib/session-lifecycle.js')
+      ).href;
+      const script = `
+        import { initializeSession } from ${JSON.stringify(moduleUrl)};
+        const sessionsPath = process.env.TEXTGENHUB_SESSIONS_FILE;
+        await initializeSession({
+          sessionsPath, requestedIndex: 0,
+          createCandidate: async index => ({
+            session: { index, id: 'new-session', debugPort: 19102,
+              userDataDir: sessionsPath + '.new-profile' },
+            launch: async () => ({ browser: { disconnect: async () => {} }, page: {} }),
+          }),
+          authenticate: async () => {},
+          afterDurableWrite: step => { if (step === process.env.CRASH_STEP) process.exit(91); },
+        });
+      `;
+      const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+        env: { ...process.env, CRASH_STEP: boundary }, encoding: 'utf8', timeout: 15000,
+      });
+      assert.equal(child.status, 91, child.stderr || String(child.error));
+      await lifecycle.recoverSessionLifecycle(sessionsPath);
+      // Recovery is idempotent and all persisted conversation identities still route.
+      await lifecycle.recoverSessionLifecycle(sessionsPath);
+      const data = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+      const installed = ['sessions:installed', 'journal:registered',
+        'sessions:retired', 'journal:committed'].includes(boundary.replace(/:temp$/, '')) &&
+        boundary !== 'sessions:installed:temp';
+      assert.equal(data.sessions[0].id, installed ? 'new-session' : 'old-session');
+      if (installed) {
+        assert.equal(data.metadata.retiredSessions[0].retirementJournalState, 'committed');
+        assert.equal(lifecycle.resolveSession(data, 0, 'old-session').debugPort, 19101);
+      }
+      for (const file of [chatPath, geminiPath]) {
+        const item = Object.values(JSON.parse(fs.readFileSync(file, 'utf8')).conversations)[0];
+        assert.equal(lifecycle.resolveSession(data, item.session, item.sessionId || null).id, 'old-session');
+      }
+    });
+  }
+
+  for (const boundary of ['recovery:sessions:temp', 'recovery:sessions',
+    'recovery:journal:temp', 'recovery:journal']) {
+    it('restarts recovery after process death at ' + boundary, async () => {
+      const { spawnSync } = require('node:child_process');
+      const moduleUrl = require('node:url').pathToFileURL(
+        path.resolve(__dirname, '../src/textgenhub/webui/chatgpt/lib/session-lifecycle.js')
+      ).href;
+      const run = script => spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+        env: { ...process.env, CRASH_STEP: boundary }, encoding: 'utf8', timeout: 15000,
+      });
+      const crash = run(`
+        import { initializeSession } from ${JSON.stringify(moduleUrl)};
+        const sessionsPath = process.env.TEXTGENHUB_SESSIONS_FILE;
+        await initializeSession({
+          sessionsPath, requestedIndex: 0,
+          createCandidate: async index => ({
+            session: { index, id: 'new-session', debugPort: 19102,
+              userDataDir: sessionsPath + '.new-profile' },
+            launch: async () => ({ browser: { disconnect: async () => {} }, page: {} }),
+          }),
+          authenticate: async () => {},
+          afterDurableWrite: step => { if (step === 'sessions:installed') process.exit(91); },
+        });
+      `);
+      assert.equal(crash.status, 91, crash.stderr);
+      const recovery = run(`
+        import { recoverSessionLifecycle } from ${JSON.stringify(moduleUrl)};
+        await recoverSessionLifecycle(process.env.TEXTGENHUB_SESSIONS_FILE, {
+          afterDurableWrite: step => { if (step === process.env.CRASH_STEP) process.exit(91); },
+        });
+      `);
+      assert.equal(recovery.status, 91, recovery.stderr);
+      await lifecycle.recoverSessionLifecycle(sessionsPath);
+      const data = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+      assert.equal(data.sessions[0].id, 'new-session');
+      assert.equal(data.metadata.retiredSessions[0].retirementJournalState, 'committed');
+    });
+  }
 
   it('rejects a candidate that reuses a retired session port', async () => {
     const data = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));

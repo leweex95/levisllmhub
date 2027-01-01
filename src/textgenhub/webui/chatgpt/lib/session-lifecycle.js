@@ -51,25 +51,37 @@ function readJson(file, fallback) {
   }
 }
 
-function atomicJson(file, value) {
+function atomicJson(file, value, afterTempSync = () => {}) {
   const directory = path.dirname(file);
   assertNoLinks(directory);
   assertNoLinks(file);
   const parent = fs.lstatSync(directory);
   if (!parent.isDirectory() || parent.isSymbolicLink()) throw new Error('Unsafe registry directory');
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  const fd = fs.openSync(temporary, 'wx', 0o600);
+  let fd;
   try {
-    fs.writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    fs.fsyncSync(fd);
-  } finally { fs.closeSync(fd); }
-  try { fs.renameSync(temporary, file); }
-  finally { try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+    fd = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+      fs.fsyncSync(fd);
+      afterTempSync();
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(temporary, file);
+    // Windows does not support opening directories for fsync through Node.
+    if (process.platform !== 'win32') {
+      const dirFd = fs.openSync(directory, 'r');
+      try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+    }
+  } finally {
+    if (fd !== undefined) {
+      try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+  }
 }
 
-function writeJournal(file, record) {
+function writeJournal(file, record, afterTempSync = () => {}) {
   record.updatedAt = new Date().toISOString();
-  atomicJson(file, record);
+  atomicJson(file, record, afterTempSync);
 }
 
 async function acquireRecoverableLock(file, timeout = 120000) {
@@ -159,7 +171,7 @@ function validateRegistry(data) {
   }
 }
 
-function conversationAliases(files, oldIndex, oldId) {
+function conversationAliases(files, oldIndex, oldId, afterWrite = () => {}) {
   const aliases = [];
   for (const file of files) {
     const registry = readJson(file.path, { conversations: {} });
@@ -169,7 +181,8 @@ function conversationAliases(files, oldIndex, oldId) {
     }
     let changed = false;
     for (const [handle, conversation] of Object.entries(registry.conversations)) {
-      if (conversation && conversation.session === oldIndex) {
+      if (conversation && conversation.session === oldIndex &&
+          (!conversation.sessionId || conversation.sessionId === oldId)) {
         aliases.push(`${file.provider}:${handle}`);
         if (!conversation.sessionId) {
           conversation.sessionId = oldId;
@@ -183,7 +196,10 @@ function conversationAliases(files, oldIndex, oldId) {
         changed = true;
       }
     }
-    if (changed) atomicJson(file.path, registry);
+    if (changed) {
+      atomicJson(file.path, registry, () => afterWrite('conversation:' + file.provider + ':temp'));
+      afterWrite('conversation:' + file.provider);
+    }
   }
   return aliases;
 }
@@ -235,6 +251,69 @@ function retentionEligibleAt() {
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
 }
 
+// Recovery uses the session registry replacement as the commit point. Conversation
+// pins written before it remain valid against the previous active session.
+async function recoverLockedLifecycle(sessionsPath, afterWrite = () => {}) {
+  const directory = path.dirname(sessionsPath);
+  const prefix = path.basename(sessionsPath) + '.lifecycle.';
+  const names = fs.readdirSync(directory)
+    .filter(name => name.startsWith(prefix) && name.endsWith('.json')).sort();
+  const registryLock = await acquireRecoverableLock(`${sessionsPath}.registry-write.lock`);
+  try {
+    for (const name of names) {
+      const file = path.join(directory, name);
+      const journal = readJson(file, null);
+      // Historical v1 journals are evidence only. Never infer their state.
+      if (journal?.schema_version === 1) continue;
+      if (journal?.schema_version !== 2) throw new Error('Session lifecycle journal is ambiguous');
+      if (['committed', 'abandoned', 'candidate_failed'].includes(journal.state)) continue;
+      if (!['candidate_created', 'candidate_authenticated', 'commit_prepared',
+        'registration_committed'].includes(journal.state) ||
+        journal.operation !== 'session_reinitialization' ||
+        typeof journal.transaction_id !== 'string' ||
+        name !== prefix + journal.transaction_id + '.json' ||
+        !Number.isSafeInteger(journal.target_index) || journal.target_index < 0 ||
+        typeof journal.candidate_session_id !== 'string' || !journal.candidate_session_id ||
+        !(journal.previous_session_id === null || typeof journal.previous_session_id === 'string')) {
+        throw new Error('Session lifecycle journal is ambiguous');
+      }
+      const current = readJson(sessionsPath, { sessions: [], metadata: {} });
+      validateRegistry(current);
+      const activeId = current.sessions.find(session => session.index === journal.target_index)?.id ?? null;
+      if (activeId === journal.candidate_session_id) {
+        const retired = (current.metadata?.retiredSessions || [])
+          .filter(item => item.retirementJournalId === journal.transaction_id);
+        if (journal.previous_session_id !== null) {
+          if (retired.length !== 1 || retired[0].session.id !== journal.previous_session_id ||
+              !['pending', 'committed'].includes(retired[0].retirementJournalState))
+            throw new Error('Session lifecycle retirement is ambiguous');
+          if (retired[0].retirementJournalState === 'pending') {
+            retired[0].retirementJournalState = 'committed';
+            current.metadata.last_updated = new Date().toISOString();
+            atomicJson(sessionsPath, current, () => afterWrite('recovery:sessions:temp'));
+            afterWrite('recovery:sessions');
+          }
+        } else if (retired.length) {
+          throw new Error('Unexpected session lifecycle retirement');
+        }
+        journal.state = 'committed';
+      } else if (activeId === journal.previous_session_id) {
+        journal.state = 'abandoned';
+      } else {
+        throw new Error('Session lifecycle recovery requires operator review');
+      }
+      writeJournal(file, journal, () => afterWrite('recovery:journal:temp'));
+      afterWrite('recovery:journal');
+    }
+  } finally { registryLock.releaseIfSafe(); }
+}
+
+export async function recoverSessionLifecycle(sessionsPath, { afterDurableWrite = () => {} } = {}) {
+  const lock = await acquireRecoverableLock(`${sessionsPath}.lifecycle.lock`);
+  try { await recoverLockedLifecycle(sessionsPath, afterDurableWrite); }
+  finally { lock.releaseIfSafe(); }
+}
+
 /** Candidate authentication and registry replacement form one fail-closed transaction. */
 export async function initializeSession({
   sessionsPath,
@@ -242,6 +321,7 @@ export async function initializeSession({
   ensureRegistry,
   createCandidate,
   authenticate,
+  afterDurableWrite = () => {},
 }) {
   const lifecycleLock = await acquireRecoverableLock(`${sessionsPath}.lifecycle.lock`);
   let oldLock;
@@ -252,6 +332,7 @@ export async function initializeSession({
   let journal;
   let retirementTrackingIncomplete = false;
   try {
+    await recoverLockedLifecycle(sessionsPath, afterDurableWrite);
     const initialRegistryLock = await acquireRecoverableLock(`${sessionsPath}.registry-write.lock`);
     let initial;
     try {
@@ -288,7 +369,7 @@ export async function initializeSession({
     const transactionId = randomUUID();
     journalPath = `${sessionsPath}.lifecycle.${transactionId}.json`;
     journal = {
-      schema_version: 1,
+      schema_version: 2,
       transaction_id: transactionId,
       operation: 'session_reinitialization',
       state: 'candidate_created',
@@ -299,7 +380,8 @@ export async function initializeSession({
       candidate_debug_port: candidate.debugPort,
       created_at: new Date().toISOString(),
     };
-    writeJournal(journalPath, journal);
+    writeJournal(journalPath, journal, () => afterDurableWrite('journal:created:temp'));
+    afterDurableWrite('journal:created');
 
     candidateLock = await acquireRecoverableLock(`${sessionsPath}.${candidate.debugPort}.lock`, 1000);
     const launched = await launchCandidate();
@@ -309,7 +391,8 @@ export async function initializeSession({
     candidate.loginStatus = 'logged_in';
     candidate.lastUsed = new Date().toISOString();
     journal.state = 'candidate_authenticated';
-    writeJournal(journalPath, journal);
+    writeJournal(journalPath, journal, () => afterDurableWrite('journal:authenticated:temp'));
+    afterDurableWrite('journal:authenticated');
 
     const registryLock = await acquireRecoverableLock(`${sessionsPath}.registry-write.lock`);
     const conversationLocks = [];
@@ -337,8 +420,12 @@ export async function initializeSession({
       const aliases = current.metadata.retiredSessionAliases &&
         typeof current.metadata.retiredSessionAliases === 'object'
         ? current.metadata.retiredSessionAliases : {};
+      // No registry mutation may precede the durable transaction intent.
+      journal.state = 'commit_prepared';
+      writeJournal(journalPath, journal, () => afterDurableWrite('journal:prepared:temp'));
+      afterDurableWrite('journal:prepared');
       if (previous) {
-        for (const key of conversationAliases(conversationFiles, index, previous.id)) {
+        for (const key of conversationAliases(conversationFiles, index, previous.id, afterDurableWrite)) {
           aliases[key] = previous.id;
         }
         const legacyScopeAliases = current.metadata.legacyScopeSessionAliases &&
@@ -364,28 +451,22 @@ export async function initializeSession({
       current.metadata.last_active_session_index = index;
       current.metadata.session_cursor = (current.metadata.session_cursor || 0) + 1;
       current.metadata.last_updated = new Date().toISOString();
-      journal.state = 'commit_prepared';
-      writeJournal(journalPath, journal);
-      atomicJson(sessionsPath, current);
-      try {
-        journal.state = 'registration_committed';
-        writeJournal(journalPath, journal);
-        journal.state = 'committed';
-        writeJournal(journalPath, journal);
+      atomicJson(sessionsPath, current, () => afterDurableWrite('sessions:installed:temp'));
+      afterDurableWrite('sessions:installed');
+      journal.state = 'registration_committed';
+      writeJournal(journalPath, journal, () => afterDurableWrite('journal:registered:temp'));
+      afterDurableWrite('journal:registered');
 
-        if (previous) {
-          const retiredEntry = retired.find(item => item.retirementJournalId === transactionId);
-          if (retiredEntry) {
-            retiredEntry.retirementJournalState = 'committed';
-            current.metadata.last_updated = new Date().toISOString();
-            atomicJson(sessionsPath, current);
-          }
-        }
-      } catch {
-        // ponytail: registry replacement is already committed; leave retirement
-        // evidence pending and protected rather than reporting a false rollback.
-        retirementTrackingIncomplete = true;
+      if (previous) {
+        const retiredEntry = retired.find(item => item.retirementJournalId === transactionId);
+        retiredEntry.retirementJournalState = 'committed';
+        current.metadata.last_updated = new Date().toISOString();
+        atomicJson(sessionsPath, current, () => afterDurableWrite('sessions:retired:temp'));
+        afterDurableWrite('sessions:retired');
       }
+      journal.state = 'committed';
+      writeJournal(journalPath, journal, () => afterDurableWrite('journal:committed:temp'));
+      afterDurableWrite('journal:committed');
     } finally {
       for (const lock of conversationLocks.reverse()) lock.releaseIfSafe();
       registryLock.releaseIfSafe();
@@ -407,12 +488,17 @@ export async function initializeSession({
       retirementTrackingIncomplete,
     };
   } catch (error) {
-    if (journal && journalPath) {
+    let installed = false;
+    try {
+      installed = !!journal && readJson(sessionsPath, { sessions: [] }).sessions
+        .some(session => session.id === journal.candidate_session_id);
+    } catch { /* ambiguous registry requires recovery */ }
+    if (journal && journalPath && !installed && journal.state === 'candidate_created') {
       journal.state = 'candidate_failed';
       journal.failure = 'authentication_or_registry_error';
       try { writeJournal(journalPath, journal); } catch { /* preserve original failure */ }
     }
-    if (browser && owned) {
+    if (browser && owned && !installed) {
       try { await browser.close(); } catch { /* never close the previous registered browser */ }
     } else if (browser) {
       try { await browser.disconnect(); } catch { /* preserve candidate state for inspection */ }

@@ -62,3 +62,39 @@ cleanup.
 Do not upload or publish the full JSON inventory from a production machine
 without reviewing it: it can contain local paths and storage metadata. The
 workflow prints only the concise summary.
+
+## Windows qualification
+
+From a clean checkout with Node dependencies and the Poetry environment already
+installed, run `powershell -NoProfile -File .\tests\windows-production-qualification.ps1`.
+The default run executes offline regression and packaging checks and read-only
+session inspection. It writes a JSON receipt and local test logs under
+`%LOCALAPPDATA%\textgenhub\qualification`. Review logs before sharing.
+
+For authenticated recovery and browser failover, explicitly authorize a
+dedicated test profile and a conversation suitable for an added test turn:
+`-Live -DedicatedProfileConfirmed -ConversationUrl https://chatgpt.com/c/<uuid> -Session 0`.
+This optional mode interrupts the dedicated browser. Keep the receipt private.
+The script does not invoke storage cleanup or enable scheduled deletion.
+
+## Coordination and limitations
+
+Generation publishes an operation lock before rechecking the maintenance marker.
+Maintenance publishes its marker before checking all operation locks, and
+rechecks ownership and eligibility for each target immediately before removal.
+A crashed generator can leave a lock behind. Treat it as unresolved evidence
+and investigate the owning process before an operator removes anything.
+
+These checks coordinate cooperating TextGenHub processes using the same state
+directory. External Chrome instances, older versions, and other programs may
+ignore the protocol. Process and listener inventories are snapshots, and
+filesystem paths can change between checks and removal. Stop unrelated browser
+processes and writers before maintenance. The checks do not provide an atomic
+filesystem transaction against hostile or non-cooperating writers.
+
+The scheduled workflow requires the `textgenhub-production` runner label and
+repository variables `TEXTGENHUB_PRODUCTION_RUNNER_NAME`,
+`TEXTGENHUB_PRODUCTION_SESSIONS_FILE` and
+`TEXTGENHUB_PRODUCTION_PROFILE_ROOT`. The latter two must match the Windows
+production defaults for the runner account. Missing configuration, mismatched
+roots, or reparse points block the workflow. Scheduled runs remain read-only.
