@@ -27,3 +27,27 @@ try {
     }
     if ((Get-FileHash $file).Hash -ne $before) { throw 'Registry changed despite blocker.' }
 } finally { Remove-Item -LiteralPath $root -Recurse -Force }
+
+# Classifier fixtures use synthetic local state only.
+$root = Join-Path ([IO.Path]::GetTempPath()) ('tgh-evidence-test-' + [guid]::NewGuid())
+New-Item -ItemType Directory $root | Out-Null
+try {
+    . (Join-Path $PSScriptRoot '../scripts/DebugPortEvidence.ps1')
+    $owner = '12345678-1234-1234-1234-123456789abc'
+    $terminal = @{ schema_version=1; owner=$owner; phase='finished'
+        disposition='remote_operation_finished'; replay_permitted=$false
+        journal=@(@{owner=$owner; phase='finished'}) }
+    $archive = Join-Path $root "sessions.json.9222.lock.reconciled.$owner.json"
+    $terminal | ConvertTo-Json -Depth 8 | Set-Content $archive
+    Set-Content (Join-Path $root 'sessions.json.9223.lock.persistent.aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json') '{"owner":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","journal":[{"owner":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","phase":"submission_uncertain"}]}'
+    Set-Content (Join-Path $root 'sessions.json.9224.lock') '{}'
+    Set-Content (Join-Path $root 'sessions.json.9225.lock.reconciled.bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.json') '{bad'
+    $records = Get-PortEvidence $root
+    if (($records | Where-Object name -eq ([IO.Path]::GetFileName($archive))).category -ne 'safe-to-acknowledge historical archive') { throw 'Terminal classification failed.' }
+    foreach ($category in @('unresolved recovery dependency','active lock','malformed evidence')) {
+        if (!@($records | Where-Object category -eq $category).Count) { throw "Missing $category" }
+    }
+    @{lockOwner=$owner} | ConvertTo-Json | Set-Content (Join-Path $root 'conversations.json')
+    $records = Get-PortEvidence $root
+    if (($records | Where-Object name -eq ([IO.Path]::GetFileName($archive))).category -ne 'unresolved recovery dependency') { throw 'Reference was missed.' }
+} finally { Remove-Item -LiteralPath $root -Recurse -Force }

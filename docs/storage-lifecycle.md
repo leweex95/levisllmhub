@@ -168,3 +168,18 @@ The migration changes explicit registry ports only. Do not start a client
 that ignores configured ports. Review `session-routing.js`,
 `session-lifecycle.js`, both provider conversation CLIs and
 `attempt-lock.js` before restarting. No authentication files are copied or edited.
+
+Run the read-only classifier first:
+
+```powershell
+& .\scripts\Repair-TextGenHubDebugPorts.ps1 -Mode Classify
+```
+
+Optionally add `-ReviewManifestOutput 'C:\private\review.json'` to create a
+new hash-bound manifest of locally terminal, unreferenced reconciled archives.
+Review the report and independently verify disposition before supplying this
+manifest as `-ReviewedEvidence`. Persistent and inconclusive archives remain
+blocked. Local terminal state does not establish remote response delivery.
+Process diagnostics expose PID, executable and command-line classification.
+CIM cannot establish actual file-handle access, so unknown access blocks
+apply. Stop clients before migration.

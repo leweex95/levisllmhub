@@ -1,11 +1,12 @@
 #Requires -Version 7.2
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [ValidateSet('DryRun','Apply','Rollback')] [string] $Mode = 'DryRun',
+    [ValidateSet('DryRun','Classify','Apply','Rollback')] [string] $Mode = 'DryRun',
     [string] $RegistryPath = (Join-Path $env:LOCALAPPDATA 'textgenhub/sessions.json'),
     [string] $ExpectedHash,
     [string] $BackupManifest,
     [string] $ReviewedEvidence,
+    [string] $ReviewManifestOutput,
     [switch] $ClientsStopped
 )
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,28 @@ function Hash-File([string] $p) { (Get-FileHash -LiteralPath $p -Algorithm SHA25
 function Read-Registry([string] $p) {
     # JsonNode preserves date strings and unknown fields.
     return ,([System.Text.Json.Nodes.JsonNode]::Parse([IO.File]::ReadAllText($p)))
+}
+ . (Join-Path $PSScriptRoot 'DebugPortEvidence.ps1')
+if ($Mode -eq 'Classify') {
+    $records = Get-PortEvidence $dir
+    $counts = @{}
+    foreach ($record in $records) { $counts[$record.category] = 1 + [int]$counts[$record.category] }
+    $eligible = @{}
+    foreach ($record in $records) {
+        if ($record.category -eq 'safe-to-acknowledge historical archive') { $eligible[$record.name] = $record.sha256 }
+    }
+    if ($ReviewManifestOutput) {
+        # CreateNew prevents overwriting any existing file or evidence.
+        $output = [IO.Path]::GetFullPath($ReviewManifestOutput)
+        if ([IO.Path]::GetDirectoryName($output) -eq $dir) { throw 'Write manifest outside the registry directory.' }
+        $stream = [IO.File]::Open($output,'CreateNew','Write','None')
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes(($eligible | ConvertTo-Json))
+            $stream.Write($bytes,0,$bytes.Length)
+        } finally { $stream.Dispose() }
+    }
+    @{ mode='Classify'; counts=$counts; evidence=$records; processes=(Get-PortProcesses $dir) } | ConvertTo-Json -Depth 10
+    return
 }
 $hash = Hash-File $path
 $root = Read-Registry $path
@@ -97,26 +120,19 @@ if ($ReviewedEvidence) {
     Assert-PlainPath $ReviewedEvidence
     $review = Get-Content -LiteralPath $ReviewedEvidence -Raw | ConvertFrom-Json -AsHashtable
 }
-foreach ($name in $evidence) {
-    # Only immutable archives may be acknowledged after independent review.
-    # Active locks, journals and unknown files always block.
-    if ($name -notmatch '^sessions\.json\.\d+\.lock\.(abandoned-journal|persistent|reconciled|abandoned|cleanup)\.[0-9a-f-]+\.json$' -or
-        !$review.ContainsKey($name)) {
-        $blockers += 'Unreviewed or active recovery evidence.'
-        continue
+$classified = Get-PortEvidence $dir
+foreach ($record in $classified) {
+    if ($record.category -ne 'safe-to-acknowledge historical archive' -or
+        !$review.ContainsKey($record.name) -or $review[$record.name] -ne $record.sha256) {
+        $blockers += 'Unresolved or unreviewed recovery evidence.'
     }
-    $archive = Join-Path $dir $name
-    Assert-PlainPath $archive
-    if ((Hash-File $archive) -ne $review[$name]) { $blockers += 'Reviewed archive hash mismatch.' }
 }
 if (!$ClientsStopped) { $blockers += 'Client shutdown not confirmed.' }
-$busy = @(Get-CimInstance Win32_Process | Where-Object {
-    $_.Name -match '^(node|chrome|chromium|python|pythonw|textgenhub)\.exe$'
-})
-if ($busy.Count) { $blockers += 'Potential client or browser processes running.' }
+$processes = Get-PortProcesses $dir
+if ($processes.Count) { $blockers += 'Potential client processes require review.' }
 $ports = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object State -eq Listen | Select-Object -ExpandProperty LocalPort)
 if (@($plan | Where-Object { $ports -contains $_.to }).Count) { $blockers += 'Target port has a listener.' }
-$result = @{ mode=$Mode; registryHash=$hash; plan=$plan; blockers=$blockers; evidence=$evidence }
+$result = @{ mode=$Mode; registryHash=$hash; plan=$plan; blockers=@($blockers | Select-Object -Unique); evidence=$classified; processes=$processes }
 if ($Mode -eq 'DryRun') { $result | ConvertTo-Json -Depth 8; return }
 if (!$ExpectedHash -or $ExpectedHash -ne $hash) { throw 'Supply the current dry-run hash.' }
 if ($blockers.Count) { throw ($blockers -join ' ') }
