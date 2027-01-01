@@ -29,31 +29,16 @@ def _get_default_chatgpt_user_data_dir() -> str:
 
 
 def _get_central_sessions_dir() -> str:
-    if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if not local_app_data:
-            local_app_data = str(Path(os.environ.get("USERPROFILE") or Path.home()) / "AppData" / "Local")
-        return str(Path(local_app_data) / "chromium-chatgpt-sessions")
-
-    home = os.environ.get("HOME") or str(Path.home())
-    return str(Path(home) / ".config" / "chromium-chatgpt-sessions")
+    from textgenhub.storage import _profile_root
+    return str(_profile_root())
 
 
 def _get_sessions_file_path() -> Path:
-    if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            central_path = Path(local_app_data) / "textgenhub" / "sessions.json"
-        else:
-            user_profile = os.environ.get("USERPROFILE")
-            if user_profile:
-                central_path = Path(user_profile) / "AppData" / "Local" / "textgenhub" / "sessions.json"
-            else:
-                home = os.environ.get("HOME") or str(Path.home())
-                central_path = Path(home) / ".local" / "share" / "textgenhub" / "sessions.json"
-    else:
-        home = os.environ.get("HOME") or str(Path.home())
-        central_path = Path(home) / ".local" / "share" / "textgenhub" / "sessions.json"
+    from textgenhub.storage import _session_file
+    central_path = _session_file()
+    # An explicit registry is caller-owned. Never migrate an unrelated local file into it.
+    if os.environ.get("TEXTGENHUB_SESSIONS_FILE"):
+        return central_path
 
     # Migration logic: if local sessions.json exists but central doesn't, migrate it
     local_path = Path("sessions.json")

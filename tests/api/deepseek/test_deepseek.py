@@ -12,7 +12,7 @@ def mock_post(status=200, content="hello", exception=None):
     m.json.return_value = {"choices": [{"message": {"content": content}}]}
     return patch("textgenhub.api.deepseek.deepseek.requests.post", return_value=m)
 
-def test_ask_behavior():
+def test_ask_behavior(isolated_test_storage):
     # 1. Standard success path & headers
     with mock_post(content="hello") as m:
         assert ask("hi", api_key="sk-abc") == "hello"
@@ -26,7 +26,7 @@ def test_ask_behavior():
         assert m.call_args.kwargs["json"]["messages"][0] == {"role": "system", "content": "be helpful"}
 
     # 3. Validation and errors
-    with patch.dict(os.environ, {}, clear=True), pytest.raises(ValueError, match="API key"):
+    with patch.dict(os.environ, isolated_test_storage, clear=True), pytest.raises(ValueError, match="API key"):
         ask("hi")
 
     with mock_post(status=401), pytest.raises(RuntimeError, match="authentication"):
@@ -44,8 +44,8 @@ def test_class_chat_delegates():
         assert m.call_args.kwargs["prompt"] == "hi"
 
 
-def test_official_endpoint_and_current_default_model():
-    with patch.dict(os.environ, {}, clear=True), mock_post() as post:
+def test_official_endpoint_and_current_default_model(isolated_test_storage):
+    with patch.dict(os.environ, isolated_test_storage, clear=True), mock_post() as post:
         ask("hi", api_key="test-key")
         assert post.call_args.args[0] == "https://api.deepseek.com/v1/chat/completions"
         assert post.call_args.kwargs["json"]["model"] == "deepseek-flash"

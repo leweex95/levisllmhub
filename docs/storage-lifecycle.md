@@ -80,8 +80,9 @@ installed, run the following offline qualification commands.
 ```powershell
 poetry install
 npm ci
-powershell -NoProfile -File .\tests\windows-production-qualification.ps1
-# Optional read-only inventory on the intended runner, after verifying roots
+# Synthetic storage assessment and full offline suites on an isolated Windows host
+powershell -NoProfile -File .\tests\windows-production-qualification.ps1 -IsolatedStorage
+# Read-only assessment on the intended runner, after verifying roots
 powershell -NoProfile -File .\tests\windows-production-qualification.ps1 -StorageReadOnly
 ```
 
@@ -91,10 +92,10 @@ reclaimable bytes, skipped targets and blockers, run
 The assessment requests Windows access handles without deleting or writing
 targets. It checks up to 10,000 entries per target and blocks on incomplete
 permission inventories. ACL changes and sharing violations can still occur
-after assessment. The optional `-StorageReadOnly` qualification saves the
+after assessment. The `-StorageReadOnly` qualification saves the
 assessment locally and fails if it reports blockers.
 
-The receipt records the commit and step outcomes under
+The isolated mode creates synthetic roots under the evidence directory and never qualifies actual production storage. The receipt records the commit and step outcomes under
 `%LOCALAPPDATA%\textgenhub\qualification`. Review the receipt and verify
 production roots, permissions, skipped targets and blockers before any opt-in.
 The optional `-Live -DedicatedProfileConfirmed -ConversationUrl

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ctypes
 import contextvars
@@ -36,29 +37,46 @@ _DEFAULT_MIN_FREE = 20 * 1024 * 1024 * 1024
 _DEFAULT_RETENTION_DAYS = 7
 
 
+def _home_directory() -> Path:
+    try:
+        return Path.home()
+    except RuntimeError as error:
+        raise RuntimeError(
+            "TextGenHub storage home unavailable. Configure TEXTGENHUB_SESSIONS_FILE "
+            "and TEXTGENHUB_STORAGE_PROFILE_ROOT with absolute paths."
+        ) from error
+
+
 def _session_file() -> Path:
     override = os.environ.get("TEXTGENHUB_SESSIONS_FILE")
     if override:
-        return Path(override).expanduser()
+        path = Path(override).expanduser()
+        if not path.is_absolute():
+            raise RuntimeError("TEXTGENHUB_SESSIONS_FILE must be an absolute path")
+        return path
     if os.name == "nt":
         local = os.environ.get("LOCALAPPDATA")
         if not local:
-            profile = os.environ.get("USERPROFILE") or str(Path.home())
+            profile = os.environ.get("USERPROFILE") or str(_home_directory())
             local = str(Path(profile) / "AppData" / "Local")
         return Path(local) / "textgenhub" / "sessions.json"
-    return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "textgenhub" / "sessions.json"
+    data_home = os.environ.get("XDG_DATA_HOME") or _home_directory() / ".local" / "share"
+    return Path(data_home) / "textgenhub" / "sessions.json"
 
 
 def _profile_root() -> Path:
     override = os.environ.get("TEXTGENHUB_STORAGE_PROFILE_ROOT")
     if override:
-        return Path(override).expanduser()
+        path = Path(override).expanduser()
+        if not path.is_absolute():
+            raise RuntimeError("TEXTGENHUB_STORAGE_PROFILE_ROOT must be an absolute path")
+        return path
     if os.name == "nt":
         local = os.environ.get("LOCALAPPDATA")
         if not local:
-            local = str(Path(os.environ.get("USERPROFILE") or Path.home()) / "AppData" / "Local")
+            local = str(Path(os.environ.get("USERPROFILE") or _home_directory()) / "AppData" / "Local")
         return Path(local) / "chromium-chatgpt-sessions"
-    return Path.home() / ".config" / "chromium-chatgpt-sessions"
+    return _home_directory() / ".config" / "chromium-chatgpt-sessions"
 
 
 def _int_setting(name: str, default: int, minimum: int = 0) -> int:
@@ -535,6 +553,17 @@ def _mtime(path: Path) -> str | None:
         return None
 
 
+def _windows_powershell_command(script: str) -> list[str]:
+    # EncodedCommand avoids Windows argv quoting differences for multiline scripts.
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    return ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+
+
+def _windows_powershell_env(**overrides: str) -> dict[str, str]:
+    # A pwsh 7 parent can pass incompatible module paths to Windows PowerShell 5.
+    return {**{k: v for k, v in os.environ.items() if k.casefold() != "psmodulepath"}, **overrides}
+
+
 def _process_profile_matches(profiles: list[Path]) -> dict[str, Any]:
     if not profiles:
         return {"available": True, "matching_count": 0, "unknown_count": 0}
@@ -556,9 +585,9 @@ foreach ($p in $procs) {
 """
         try:
             result = subprocess.run(
-                ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                _windows_powershell_command(script),
                 capture_output=True, text=True, timeout=12, check=True,
-                env={**os.environ, "TEXTGENHUB_STORAGE_TARGETS": targets},
+                env=_windows_powershell_env(TEXTGENHUB_STORAGE_TARGETS=targets),
             )
             report = json.loads(result.stdout)
             if not isinstance(report, dict) or report.get("available") is not True:
@@ -919,11 +948,17 @@ def inspect_storage(
                              reasons=["persistent_state_and_recovery_evidence_protected"])
         entries.append(state_entry)
 
-    home = Path.home()
-    binary_paths = [home / ".cache" / "puppeteer"]
+    # Shared binary inventory is optional when storage roots are explicit.
+    try:
+        home = _home_directory()
+        binary_paths = [home / ".cache" / "puppeteer"]
+    except RuntimeError:
+        home = None
+        binary_paths = []
     if os.name == "nt":
-        local = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
-        binary_paths.append(local / "puppeteer")
+        local = os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local" if home else None)
+        if local:
+            binary_paths.append(Path(local) / "puppeteer")
     for binary_root in binary_paths:
         if binary_root.exists():
             size = _scan_tree(binary_root) if _safe_components(binary_root, binary_root.parent) else None
@@ -1075,9 +1110,9 @@ else { $d = $p.CreationDate; if ($d -is [string]) { $d = [System.Management.Mana
 """
         try:
             result = subprocess.run(
-                ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+                _windows_powershell_command(script),
                 capture_output=True, text=True, timeout=5, check=True,
-                env={**os.environ, "TEXTGENHUB_STORAGE_PID": str(pid)},
+                env=_windows_powershell_env(TEXTGENHUB_STORAGE_PID=str(pid)),
             )
             value = result.stdout.strip()
             return int(value) if value.isdigit() else (-1 if value == "absent" else None)
