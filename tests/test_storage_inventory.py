@@ -118,3 +118,19 @@ def test_active_retired_profile_collision_blocks_cleanup(inventory):
     manifest = storage.inspect_storage(cleanup_plan=True)
     assert "duplicate_profile_path" in manifest["registry"]["errors"]
     assert manifest["summary"]["eligible_cache_targets"] == 0
+
+
+@pytest.mark.parametrize("index,valid", [(None, True), (False, False), ("0", False), (-1, False), (1.5, False)])
+def test_explicit_indexless_registry(inventory, index, valid):
+    _, _, _, sessions, data = inventory
+    data["sessions"][0]["index"] = index
+    sessions.write_text(json.dumps(data), encoding="utf-8")
+    _, errors = storage._registry()
+    assert ("invalid_session_index" not in errors) == valid
+
+
+def test_missing_index_is_invalid(inventory):
+    _, _, _, sessions, data = inventory
+    del data["sessions"][0]["index"]
+    sessions.write_text(json.dumps(data), encoding="utf-8")
+    assert "invalid_session_index" in storage._registry()[1]

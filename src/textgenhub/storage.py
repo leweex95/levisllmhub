@@ -296,7 +296,9 @@ def _registry() -> tuple[dict[str, Any] | None, list[str]]:
         index, port, user_data, identity = (
             session.get("index"), session.get("debugPort"), session.get("userDataDir"), session.get("id")
         )
-        if type(index) is not int or index < 0:
+        if index is None and "index" in session:
+            pass  # Explicitly indexless sessions route by stable identity.
+        elif type(index) is not int or index < 0:
             errors.append("invalid_session_index")
         elif not is_retired:
             if index in indexes:
