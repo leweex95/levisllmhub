@@ -380,26 +380,28 @@ $ErrorActionPreference = 'Stop'
 $p = $env:TGH_TEST_TARGET
 $c = Join-Path $p 'keep'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-$parentAcl = Get-Acl -LiteralPath $p
-$childAcl = Get-Acl -LiteralPath $c
-$parentOriginal = $parentAcl.GetSecurityDescriptorSddlForm('All')
-$childOriginal = $childAcl.GetSecurityDescriptorSddlForm('All')
+$parentInfo = [IO.DirectoryInfo]::new($p)
+$childInfo = [IO.FileInfo]::new($c)
+$parentAcl = $parentInfo.GetAccessControl()
+$childAcl = $childInfo.GetAccessControl()
+$parentOriginal = $parentAcl.GetSecurityDescriptorSddlForm('Access')
+$childOriginal = $childAcl.GetSecurityDescriptorSddlForm('Access')
 try {
   $parentAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
     $sid, [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles,
     [Security.AccessControl.AccessControlType]::Deny))
-  Set-Acl -LiteralPath $p -AclObject $parentAcl
+  $parentInfo.SetAccessControl($parentAcl)
   $childAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
     $sid, [Security.AccessControl.FileSystemRights]::Delete,
     [Security.AccessControl.AccessControlType]::Deny))
-  Set-Acl -LiteralPath $c -AclObject $childAcl
+  $childInfo.SetAccessControl($childAcl)
   & $env:TGH_TEST_PYTHON -c "from pathlib import Path; import os; from textgenhub.storage import _permission_probe; p=_permission_probe(Path(os.environ['TGH_TEST_TARGET'])/'keep'); assert not p['delete']['allowed'] and not p['parent_delete_child']['allowed'], p"
   if ($LASTEXITCODE -ne 0) { throw 'Access probe failed' }
 } finally {
-  $childAcl.SetSecurityDescriptorSddlForm($childOriginal)
-  Set-Acl -LiteralPath $c -AclObject $childAcl
-  $parentAcl.SetSecurityDescriptorSddlForm($parentOriginal)
-  Set-Acl -LiteralPath $p -AclObject $parentAcl
+  $childAcl.SetSecurityDescriptorSddlForm($childOriginal, [Security.AccessControl.AccessControlSections]::Access)
+  $childInfo.SetAccessControl($childAcl)
+  $parentAcl.SetSecurityDescriptorSddlForm($parentOriginal, [Security.AccessControl.AccessControlSections]::Access)
+  $parentInfo.SetAccessControl($parentAcl)
 }
 """
     import sys
