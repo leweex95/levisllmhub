@@ -27,6 +27,13 @@ function Test-AttemptJournal($Journal, [string] $Owner) {
     }
     return $true
 }
+# The writers serialize each lock row as compact JSON followed by LF.
+# Reconstruct those bytes to bind the archived journal to its recorded digest.
+function Get-AttemptJournalHash($Journal) {
+    $lines = foreach ($row in $Journal) { ConvertTo-Json -InputObject $row -Compress -Depth 10 }
+    $bytes = [Text.Encoding]::UTF8.GetBytes((($lines -join "`n") + "`n"))
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+}
 function Get-PortEvidence([string] $Directory) {
     $files = @(Get-ChildItem -LiteralPath $Directory -Force -File)
     $pattern = '^sessions\.json\.(\d+)\.lock\.(abandoned-journal|persistent|reconciled|abandoned|cleanup)\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$'
@@ -76,16 +83,30 @@ function Get-PortEvidence([string] $Directory) {
                                 $d.response_delivery_verified -is [bool] -and !$d.response_delivery_verified -and
                                 (($last.phase -eq 'acquired' -and $d.disposition -eq 'no_submission_started') -or
                                  ($last.phase -eq 'finished' -and $d.disposition -eq 'remote_operation_finished')) }
-                            'abandoned-journal' { $expected = switch ($last.phase) {
-                                acquired { 'no_submission_started' }; finished { 'remote_operation_finished' }
-                                default { 'abandoned_inconclusive' }
-                            }
-                                $valid = $d.schema_version -eq 1 -and $d.phase -eq $last.phase -and
-                                    $d.journal_sha256 -cmatch '^[0-9a-f]{64}$' -and $d.recorded_ms -gt 0 -and
-                                    $d.recovery_mode -in @('operator','idle_dead_owner') -and
-                                    $d.operator_confirmed_local_quiescence -is [bool] -and
+                            'abandoned-journal' {
+                                $expected = switch ($last.phase) {
+                                    acquired { 'no_submission_started' }; finished { 'remote_operation_finished' }
+                                    default { 'abandoned_inconclusive' }
+                                }
+                                $priorValid = $d.Contains('prior_run_id') -and ($null -eq $d.prior_run_id -or
+                                    ($d.prior_run_id -is [string] -and $d.prior_run_id -cmatch '^[0-9]{1,20}$'))
+                                if ($d.Contains('recovery_mode')) {
+                                    $modeValid = ($d.recovery_mode -ceq 'idle_dead_owner' -and
+                                        $d.operator_confirmed_local_quiescence -is [bool] -and !$d.operator_confirmed_local_quiescence) -or
+                                        ($d.recovery_mode -ceq 'operator' -and
+                                        $d.operator_confirmed_local_quiescence -is [bool] -and $d.operator_confirmed_local_quiescence)
+                                } else {
+                                    # Original operator-only writer (e540503), before recovery_mode existed.
+                                    $modeValid = $d.operator_confirmed_local_quiescence -is [bool] -and
+                                        $d.operator_confirmed_local_quiescence -and $d.prior_run_id -is [string] -and
+                                        $last.phase -in @('submission_uncertain','response_observed','deletion_uncertain')
+                                }
+                                $valid = $d.schema_version -eq 1 -and $priorValid -and $modeValid -and
+                                    $d.phase -ceq $last.phase -and $d.journal_sha256 -cmatch '^[0-9a-f]{64}$' -and
+                                    (Get-AttemptJournalHash $d.journal) -ceq $d.journal_sha256 -and
+                                    $d.recorded_ms -is [long] -and $d.recorded_ms -ge $last.observed_ms -and
                                     $d.loopback_port_reserved -is [bool] -and $d.loopback_port_reserved -and
-                                    $d.disposition -eq $expected -and $d.remote_completion_verified -is [bool] -and !$d.remote_completion_verified -and
+                                    $d.disposition -ceq $expected -and $d.remote_completion_verified -is [bool] -and !$d.remote_completion_verified -and
                                     $d.response_delivery_verified -is [bool] -and !$d.response_delivery_verified -and
                                     $d.replay_permitted -is [bool] -and !$d.replay_permitted
                             }
