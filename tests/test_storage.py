@@ -403,7 +403,10 @@ try {
 }
 """
     import sys
-    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                   env={**os.environ, "TGH_TEST_TARGET": str(target), "TGH_TEST_PYTHON": sys.executable},
-                   check=True, capture_output=True, text=True)
+    import base64
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                            env={**os.environ, "TGH_TEST_TARGET": str(target), "TGH_TEST_PYTHON": sys.executable},
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr + result.stdout
     assert child.read_text() == "unchanged"

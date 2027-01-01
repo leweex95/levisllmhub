@@ -92,6 +92,7 @@ jobs:
           $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE 'src'
           $env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"
           poetry run python -m pytest -p pytest_cov tests/test_storage.py tests/test_storage_inventory.py tests/test_storage_concurrency.py tests/test_legacy_registry.py -q
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Python storage tests failed' }
           npx mocha tests/idle-browser-worker.test.js tests/idle-browser-lifecycle.test.js tests/session-lifecycle.test.js tests/chatgpt-session-routing.test.js tests/chatgpt-conversation-scope.test.js tests/gemini-managed-tabs.test.js tests/browser-storage-policy.test.js --timeout 120000 --exit
 
 
