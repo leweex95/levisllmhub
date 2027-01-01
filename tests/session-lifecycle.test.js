@@ -233,3 +233,18 @@ describe('transactional session replacement', function () {
       { session: { id: 'unknown' } });
   });
 });
+
+describe('legacy registry endpoint ownership', () => {
+  it('rejects duplicate ports even for explicitly pinned identities', async () => {
+    const { resolveSession } = await import('../src/textgenhub/webui/chatgpt/lib/session-lifecycle.js');
+    const data = { sessions: [
+      { index: 0, id: 'a', debugPort: 9222, userDataDir: '/a' },
+      { index: 10, id: 'b', debugPort: 9222, userDataDir: '/b' },
+      { index: null, id: 'translation-session-delivery', debugPort: 9223, userDataDir: '/translation' }
+    ] };
+    assert.throws(() => resolveSession(data, 0), /port ownership/);
+    assert.throws(() => resolveSession(data, 10, 'b'), /port ownership/);
+    assert.equal(resolveSession(data, null, 'translation-session-delivery').id, 'translation-session-delivery');
+    assert.throws(() => resolveSession(data, 9), /missing or ambiguous/);
+  });
+});

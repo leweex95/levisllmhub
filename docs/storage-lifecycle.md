@@ -98,3 +98,38 @@ repository variables `TEXTGENHUB_PRODUCTION_RUNNER_NAME`,
 `TEXTGENHUB_PRODUCTION_PROFILE_ROOT`. The latter two must match the Windows
 production defaults for the runner account. Missing configuration, mismatched
 roots, or reparse points block the workflow. Scheduled runs remain read-only.
+
+## Legacy Windows qualification
+
+Non-contiguous integer indices are valid. A null index is not selectable by
+numeric index. A unique stable identity can address a legacy record only when
+its endpoint is uniquely owned. Duplicate debug ports block attachment to
+those records, even when pinned by identity. Storage cleanup remains blocked
+for an invalid registry. Inspection never rewrites the registry.
+
+Master selects the first matching index and connects to its configured port
+(with a 9222 fallback). A port identifies a listener, so duplicate assignments
+can attach to the wrong profile. The PR rejects ambiguous endpoints. Do not
+renumber live records automatically. For remediation, inventory each profile,
+its running browser command line and pinned conversation identities, back up
+the registry privately, and stop affected clients. Allocate distinct unused
+ports per profile and verify each browser's user-data directory before an
+operator-controlled change. Preserve stable IDs and conversation bindings.
+Keep the null-index translation record intact until its owning application
+confirms its semantics. Reinspect read-only before restarting clients.
+
+Run `powershell -NoProfile -File .\tests\windows-requalification.ps1`
+from a clean checkout with Poetry, Python 3.13, Node 24 and npm dependencies
+installed. Supply `-PreviousReceipt <path>` to reuse passing checks for the
+same commit. The script creates an isolated locked Poetry environment and
+writes local evidence. It leaves authenticated browser checks unverified.
+
+Configure the repository Actions runner with labels `self-hosted`, `windows`,
+`textgenhub-production`. Under Settings → Secrets and variables → Actions →
+Variables set `TEXTGENHUB_PRODUCTION_RUNNER_NAME` to the exact runner name,
+`TEXTGENHUB_PRODUCTION_SESSIONS_FILE` to the runner account's
+`%LOCALAPPDATA%\textgenhub\sessions.json` expanded to an absolute path, and
+`TEXTGENHUB_PRODUCTION_PROFILE_ROOT` to its absolute
+`%LOCALAPPDATA%\chromium-chatgpt-sessions` path. Leave
+`TEXTGENHUB_STORAGE_APPLY_ENABLED` unset. Verify the runner account owns the
+intended roots. Repository settings require administrative access to inspect.

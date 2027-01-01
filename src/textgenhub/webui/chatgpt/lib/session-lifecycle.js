@@ -221,6 +221,10 @@ export function resolveSession(data, index, sessionId = null) {
       typeof session.userDataDir !== 'string' || !session.userDataDir) {
     throw new Error('Session not found or missing browser configuration; run textgenhub sessions list');
   }
+  // A debug endpoint is shared by every record with that port. Never attach
+  // when its ownership is ambiguous, including retired records.
+  if ([...active, ...retired].filter(item => item.debugPort === session.debugPort).length !== 1)
+    throw new Error('Session debug port ownership is ambiguous');
   return session;
 }
 

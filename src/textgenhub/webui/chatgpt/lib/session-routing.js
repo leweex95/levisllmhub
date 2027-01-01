@@ -15,6 +15,10 @@ export async function acquireSessionLock(sessions, preferred, sessionsPath, {
   const tried = new Set();
   for (const session of candidates) {
     const port = session.debugPort || 9222;
+    if (sessions.filter(s => (s.debugPort || 9222) === port).length !== 1) {
+      if (session === first && !allowFallback) throw new Error('Session debug port ownership is ambiguous');
+      continue;
+    }
     if (!Number.isInteger(port) || port < 1 || port > 65535 || tried.has(port)) continue;
     tried.add(port);
     const lockPath = sessionsPath + '.' + port + '.lock';

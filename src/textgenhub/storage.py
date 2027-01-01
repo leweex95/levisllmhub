@@ -137,10 +137,28 @@ def _scan_tree(root: Path, *, categories: bool = False) -> dict[str, Any]:
         "complete": True,
         "reparse_points": 0,
         "read_errors": 0,
+        "issues": [],
     }
     if categories:
         result["categories"] = {}
-    if not root.exists():
+    def issue(path: Path, category: str) -> None:
+        # Bound diagnostics on large browser profiles.
+        if len(result["issues"]) < 100:
+            result["issues"].append({"path": str(path.relative_to(root)), "category": category})
+
+    def error_category(exc: OSError) -> str:
+        if isinstance(exc, PermissionError):
+            return "access_denied"
+        if isinstance(exc, FileNotFoundError):
+            return "disappeared"
+        return "filesystem_error"
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return result
+    except OSError as exc:
+        issue(root, error_category(exc))
+        result.update(complete=False, allocated_complete=False, allocated_bytes=None, read_errors=1)
         return result
     if _is_reparse(root):
         result.update(complete=False, reparse_points=1, allocated_complete=False)
@@ -156,12 +174,14 @@ def _scan_tree(root: Path, *, categories: bool = False) -> dict[str, Any]:
                     path = Path(entry.path)
                     try:
                         info = entry.stat(follow_symlinks=False)
-                    except OSError:
+                    except OSError as exc:
+                        issue(path, error_category(exc))
                         result["read_errors"] += 1
                         result["complete"] = False
                         result["allocated_complete"] = False
                         continue
                     if _is_reparse(path, info):
+                        issue(path, "reparse_point")
                         result["reparse_points"] += 1
                         result["complete"] = False
                         result["allocated_complete"] = False
@@ -190,12 +210,14 @@ def _scan_tree(root: Path, *, categories: bool = False) -> dict[str, Any]:
                         seen_files.add(identity)
                     allocated = _allocated_file_size(path, info)
                     if allocated is None:
+                        issue(path, "allocated_size_unavailable")
                         result["allocated_complete"] = False
                     else:
                         result["allocated_bytes"] += allocated
                         if categories:
                             result["categories"][category]["allocated_bytes"] += allocated
-        except OSError:
+        except OSError as exc:
+            issue(directory, error_category(exc))
             result["read_errors"] += 1
             result["complete"] = False
             result["allocated_complete"] = False
@@ -720,6 +742,7 @@ def inspect_storage(
                 "allocated_bytes": scan["allocated_bytes"] if scan["complete"] and scan["allocated_complete"] else None,
                 "size_complete": scan["complete"] and scan["allocated_complete"],
                 "categories": scan["categories"],
+                "inventory_issues": scan["issues"],
                 "eligible": False,
                 "exclusion_reasons": reasons or ["profile_data_is_protected"],
             }
@@ -906,6 +929,11 @@ def inspect_storage(
         "disk": {"total_bytes": total_bytes, "free_bytes": free_bytes},
         "registry": {
             "valid": data is not None and not registry_errors,
+            "operational_issues": [e for e in registry_errors if e in {
+                "invalid_session_index", "duplicate_session_index", "duplicate_debug_port",
+                "invalid_debug_port", "invalid_session_id", "duplicate_session_id",
+                "duplicate_profile_path", "invalid_profile_path"
+            }],
             "active_session_count": len((data or {}).get("sessions", [])),
             "registered_profiles_within_managed_root": len(profiles),
             "external_registered_profile_count": max(0, len((data or {}).get("sessions", [])) - len(profiles)),
