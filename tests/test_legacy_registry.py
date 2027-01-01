@@ -23,7 +23,8 @@ def test_production_shape_is_reportable_but_never_cleanup_eligible(tmp_path, mon
     monkeypatch.setenv("TEXTGENHUB_SESSIONS_FILE", str(registry))
     monkeypatch.setenv("TEXTGENHUB_STORAGE_PROFILE_ROOT", str(root))
     result = storage.cleanup_storage(apply=False)
-    assert {"invalid_session_index", "duplicate_debug_port"} <= set(result["registry"]["operational_issues"])
+    assert "duplicate_debug_port" in result["registry"]["operational_issues"]
+    assert "invalid_session_index" not in result["registry"]["operational_issues"]
     assert result["summary"]["eligible_cache_targets"] == 0
     assert registry.read_text(encoding="utf-8") == original
     assert all((Path(row["userDataDir"]) / "Default" / "Cache").exists() for row in rows)
