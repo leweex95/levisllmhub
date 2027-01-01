@@ -134,7 +134,7 @@ function validateRegistry(data) {
   const profiles = new Set();
   const ids = new Set();
   for (const session of data.sessions) {
-    if (!session || !(session.index === null && Object.hasOwn(session, 'index')) &&
+    if (!session || !(session.index === null || session.index === undefined) &&
         (!Number.isSafeInteger(session.index) || session.index < 0) ||
         !Number.isInteger(session.debugPort) || session.debugPort < 1 ||
         session.debugPort > 65535 || typeof session.userDataDir !== 'string' ||
@@ -143,11 +143,11 @@ function validateRegistry(data) {
     }
     const resolved = path.resolve(session.userDataDir);
     const profile = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-    if ((session.index !== null && indexes.has(session.index)) || ports.has(session.debugPort) || profiles.has(profile) ||
+    if ((session.index != null && indexes.has(session.index)) || ports.has(session.debugPort) || profiles.has(profile) ||
         ids.has(session.id)) {
       throw new Error('Session registry is ambiguous');
     }
-    if (session.index !== null) indexes.add(session.index);
+    if (session.index != null) indexes.add(session.index);
     ports.add(session.debugPort);
     profiles.add(profile);
     ids.add(session.id);
@@ -155,7 +155,7 @@ function validateRegistry(data) {
   for (const record of metadata.retiredSessions || []) {
     const session = record?.session;
     if (!record || typeof record !== 'object' || !session ||
-        !(session.index === null && Object.hasOwn(session, 'index')) &&
+        !(session.index === null || session.index === undefined) &&
         (!Number.isSafeInteger(session.index) || session.index < 0) ||
         !Number.isInteger(session.debugPort) || session.debugPort < 1 ||
         session.debugPort > 65535 || typeof session.userDataDir !== 'string' ||

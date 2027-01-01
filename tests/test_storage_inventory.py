@@ -129,8 +129,16 @@ def test_explicit_indexless_registry(inventory, index, valid):
     assert ("invalid_session_index" not in errors) == valid
 
 
-def test_missing_index_is_invalid(inventory):
+def test_legacy_missing_index_is_valid(inventory):
     _, _, _, sessions, data = inventory
     del data["sessions"][0]["index"]
+    sessions.write_text(json.dumps(data), encoding="utf-8")
+    assert storage._registry()[1] == []
+
+
+@pytest.mark.parametrize("index", [-1, "2", True, 1.5, {}, []])
+def test_malformed_index_is_invalid(inventory, index):
+    _, _, _, sessions, data = inventory
+    data["sessions"][0]["index"] = index
     sessions.write_text(json.dumps(data), encoding="utf-8")
     assert "invalid_session_index" in storage._registry()[1]
