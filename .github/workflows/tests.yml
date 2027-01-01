@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Setup Python
         uses: actions/setup-python@v4
@@ -63,6 +65,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Setup Python
         uses: actions/setup-python@v4
@@ -86,13 +90,21 @@ jobs:
         shell: pwsh
         run: ./tests/windows-debug-port-remediation.ps1
 
-      - name: Run Windows storage and lifecycle tests
+      - name: Run complete isolated Windows production qualification
         shell: pwsh
         run: |
-          $env:PYTHONPATH = Join-Path $env:GITHUB_WORKSPACE 'src'
-          $env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"
-          poetry run python -m pytest -p pytest_cov tests/test_storage.py tests/test_storage_inventory.py tests/test_storage_concurrency.py tests/test_legacy_registry.py -q
-          npx mocha tests/session-lifecycle.test.js tests/chatgpt-session-routing.test.js tests/chatgpt-conversation-scope.test.js tests/gemini-managed-tabs.test.js tests/browser-storage-policy.test.js --timeout 120000 --exit
+          ./tests/windows-production-qualification.ps1 -IsolatedStorage -EvidenceRoot (Join-Path $env:RUNNER_TEMP 'tgh-qualification')
+
+      - name: Upload isolated qualification diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/tgh-qualification/**/*.log
+            ${{ runner.temp }}/tgh-qualification/**/qualification.json
+            ${{ runner.temp }}/tgh-qualification/**/storage-assessment.json
+          if-no-files-found: warn
 
 
   release-v3-1:

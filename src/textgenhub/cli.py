@@ -29,31 +29,16 @@ def _get_default_chatgpt_user_data_dir() -> str:
 
 
 def _get_central_sessions_dir() -> str:
-    if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if not local_app_data:
-            local_app_data = str(Path(os.environ.get("USERPROFILE") or Path.home()) / "AppData" / "Local")
-        return str(Path(local_app_data) / "chromium-chatgpt-sessions")
-
-    home = os.environ.get("HOME") or str(Path.home())
-    return str(Path(home) / ".config" / "chromium-chatgpt-sessions")
+    from textgenhub.storage import _profile_root
+    return str(_profile_root())
 
 
 def _get_sessions_file_path() -> Path:
-    if os.name == "nt":
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            central_path = Path(local_app_data) / "textgenhub" / "sessions.json"
-        else:
-            user_profile = os.environ.get("USERPROFILE")
-            if user_profile:
-                central_path = Path(user_profile) / "AppData" / "Local" / "textgenhub" / "sessions.json"
-            else:
-                home = os.environ.get("HOME") or str(Path.home())
-                central_path = Path(home) / ".local" / "share" / "textgenhub" / "sessions.json"
-    else:
-        home = os.environ.get("HOME") or str(Path.home())
-        central_path = Path(home) / ".local" / "share" / "textgenhub" / "sessions.json"
+    from textgenhub.storage import _session_file
+    central_path = _session_file()
+    # An explicit registry is caller-owned. Never migrate an unrelated local file into it.
+    if os.environ.get("TEXTGENHUB_SESSIONS_FILE"):
+        return central_path
 
     # Migration logic: if local sessions.json exists but central doesn't, migrate it
     local_path = Path("sessions.json")
@@ -329,10 +314,13 @@ def main():
     storage_subparsers = storage_parser.add_subparsers(dest="action", required=True)
     storage_inspect = storage_subparsers.add_parser("inspect", help="Read-only storage inventory")
     storage_inspect.add_argument("--json", action="store_true", help="Print structured ownership and eligibility data")
+    storage_qualify = storage_subparsers.add_parser("qualify", help="Read-only permission and reclaimability assessment")
+    storage_qualify.add_argument("--json", action="store_true", help="Print private qualification evidence")
     storage_cleanup = storage_subparsers.add_parser("cleanup", help="Plan or apply cache-only cleanup")
     cleanup_mode = storage_cleanup.add_mutually_exclusive_group(required=True)
     cleanup_mode.add_argument("--dry-run", action="store_true", help="Report eligible cache cleanup without changes")
     cleanup_mode.add_argument("--apply", action="store_true", help="Apply eligible cache cleanup after quiescence checks")
+    storage_cleanup.add_argument("--if-low-space", action="store_true", help="Apply only below the configured disk threshold")
     storage_cleanup.add_argument("--json", action="store_true", help="Print structured ownership and eligibility data")
 
     conversation_parser = subparsers.add_parser("conversation", help="Manage persistent, explicitly addressed ChatGPT conversations")
@@ -445,12 +433,15 @@ def main():
         timestamp = datetime.now().isoformat()
 
         if args.provider == "storage":
-            from textgenhub.storage import cleanup_storage, format_summary, inspect_storage
+            from textgenhub.storage import cleanup_storage, format_summary, inspect_storage, qualify_storage
 
+            if args.action == "qualify":
+                print(json.dumps(qualify_storage(), ensure_ascii=False, sort_keys=True))
+                sys.exit(0)
             if args.action == "inspect":
                 report = inspect_storage()
             else:
-                report = cleanup_storage(apply=args.apply)
+                report = cleanup_storage(apply=args.apply, if_low_space=args.if_low_space)
             if args.json:
                 print(json.dumps(report, ensure_ascii=False, sort_keys=True))
             else:
@@ -459,7 +450,10 @@ def main():
                     print("Cleanup not applied: " + ", ".join(report["apply_blocked_reasons"]))
                 elif report.get("cleanup_result"):
                     print(json.dumps(report["cleanup_result"], sort_keys=True))
-            if args.action == "cleanup" and args.apply and not report.get("applied"):
+            if args.action == "cleanup" and args.apply and report.get("cleanup_result", {}).get("target_errors"):
+                sys.exit(1)
+            if (args.action == "cleanup" and args.apply and not report.get("applied")
+                    and report.get("apply_blocked_reasons") != ["space_threshold_not_crossed"]):
                 sys.exit(2)
             sys.exit(0)
 

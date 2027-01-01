@@ -1,103 +1,121 @@
 # Storage lifecycle and maintenance
 
-TextGenHub storage inspection is read-only. Cleanup is opt-in and limited to
-exact Chromium cache directories inside registered, managed profiles. It never
-deletes a whole profile, authentication/session data, conversations, extensions,
-recovery evidence, model assets, shared browser binaries, or temporary data
-whose owner cannot be verified. See
-[`storage-eligibility.json`](storage-eligibility.json) for the machine-readable
-allowlist and protected-data policy.
+Inspection and dry runs are read-only. Apply requires verified quiescence,
+exclusive maintenance ownership and a complete inventory. Unknown profiles,
+extensions, cookies, conversations, shared binaries and unverified temporary
+files remain protected. See [the policy](storage-eligibility.json).
 
-## CLI
+## Commands
 
 ```powershell
-poetry run textgenhub storage inspect
 poetry run textgenhub storage inspect --json
-poetry run textgenhub storage cleanup --dry-run
 poetry run textgenhub storage cleanup --dry-run --json
-poetry run textgenhub storage cleanup --apply
+# Explicitly authorized local apply only
+poetry run textgenhub storage cleanup --apply --json
+poetry run textgenhub storage cleanup --apply --if-low-space --json
 ```
 
-`inspect` and `cleanup --dry-run` do not modify storage. `--apply` acquires an
-exclusive maintenance marker, checks registry integrity and quiescence, then
-revalidates each exact allowlisted target immediately before deletion. If
-inventory is incomplete, ownership is ambiguous, a session/browser/recovery
-lock is present, or a managed browser may be active, apply fails closed.
-The result reports estimated reclaimed bytes and the observed free-space delta;
-the latter can differ because of compression, concurrent disk use, or filesystem
-behavior.
+The last command skips successfully when free space is at or above the
+threshold. Reports include estimated reclaimed bytes, observed free-space
+delta, remaining free bytes, skipped targets and blockers. Disk delta can
+include concurrent filesystem activity.
 
-The scanner distinguishes logical file length from allocated size. On Windows,
-allocated-size measurement uses the filesystem-reported compressed size. A scan
-with access-denied paths, reparse points, or unsupported size queries is marked
-incomplete; incomplete registered-profile data is not cleanup-eligible.
-
-## Runtime controls
+## Policy and controls
 
 - `TEXTGENHUB_BROWSER_CACHE_BUDGET_BYTES` defaults to 512 MiB per profile.
-  Controlled Chromium launch paths pass this value as the disk and media cache
-  limits; the offline cleanup budget is also evaluated per registered profile.
-- `TEXTGENHUB_DISABLE_ON_DEVICE_AI_MODELS` defaults to enabled (anything except
-  the value `0`). TextGenHub adds launch-scoped Chromium feature flags to prevent
-  managed launches from downloading on-device model assets. It does not set
-  Chrome's machine-wide `GenAILocalFoundationalModelSettings` policy.
-- `TEXTGENHUB_STORAGE_MIN_FREE_BYTES` defaults to 5 GiB and adds an inspection
-  warning when free space is below the configured threshold; it does not block
-  generation or authorize deletion.
-- `TEXTGENHUB_STORAGE_RETENTION_DAYS` defaults to 30 days for retirement
-  metadata. Retired profiles are still protected and are never automatically
-  removed.
+  Known cache directories are selected oldest first when over budget.
+- `TEXTGENHUB_DISABLE_ON_DEVICE_AI_MODELS` defaults to enabled for managed
+  Chromium launches. It changes launch flags only.
+- `TEXTGENHUB_STORAGE_MIN_FREE_BYTES` defaults to 20 GiB.
+- `TEXTGENHUB_STORAGE_RETENTION_DAYS` defaults to seven days. Existing
+  retirement deadlines are honored even if they are later.
+- `TEXTGENHUB_IDLE_CLOSE_ENABLED=1` opts into detached idle workers.
+  `TEXTGENHUB_IDLE_TIMEOUT_SECONDS` defaults to 600. Activity is recorded
+  while holding the session lock. A detached worker observes a complete idle
+  interval, including trusted input, focus, drafts and generation. It reacquires
+  the lock and rechecks the process start time, PID, endpoint, profile and
+  recovery evidence before closing. Missing evidence prevents shutdown.
+  Only ChatGPT launches made by TextGenHub's controlled launcher with idle
+  shutdown enabled and a verified spawned PID receive a receipt. Existing
+  Chrome instances, externally launched browsers, Gemini and launches without
+  a verifiable PID are never automatically closed. A focused window or an
+  unknown tab prevents closure. Browser observation is conservative and may
+  defer shutdown indefinitely during interactive use.
 
-## Windows scheduled workflow
+Retired profiles require a committed matching lifecycle journal, elapsed
+retention, isolated identity and no durable conversation references. The
+committed lifecycle journal must also bind the previous profile path and port.
+Older journals without that evidence require review. Additional Chrome profiles
+or declared authentication dependencies block deletion. Registry
+records remain as tombstones after deletion to preserve identity and replay
+protection. Exact model directories inside registered managed profiles may be
+removed when quiescent. Duplicate atomic writes of a completed maintenance
+journal are the only temporary files eligible for cleanup. Their contents and
+filesystem identity are checked. Unknown temporary directories remain protected.
 
-`.github/workflows/storage-maintenance.yml` runs daily on a Windows self-hosted
-runner and performs **inspection only**. Manual dispatch defaults to `inspect`;
-`cleanup-dry-run` is also read-only. Apply requires a manual
-`cleanup-apply` dispatch, the repository variable
-`TEXTGENHUB_STORAGE_APPLY_ENABLED=true`, and the
-`storage-maintenance-approval` environment. Configure required reviewers on
-that environment before enabling the variable. No scheduled operation applies
-cleanup.
+Retired profile deletion retains a token marker until the last step. A partial
+deletion can resume only with that marker and the original filesystem identity.
+A missing marker or replacement directory requires review.
 
-Do not upload or publish the full JSON inventory from a production machine
-without reviewing it: it can contain local paths and storage metadata. The
-workflow prints only the concise summary.
+Destructive operations write an intent to
+`storage-maintenance-journal.json` before deletion. A subsequent apply
+revalidates the target and filesystem identity before resuming. Changed
+identities, unreadable evidence and partial targets that no longer qualify
+require review. Never remove the journal to bypass a blocker.
 
-## Windows qualification
+## Windows workflow and qualification
 
-From a clean checkout with Node dependencies and the Poetry environment already
-installed, run `powershell -NoProfile -File .\tests\windows-production-qualification.ps1`.
-The default run executes offline regression and packaging checks and read-only
-session inspection. It writes a JSON receipt and local test logs under
-`%LOCALAPPDATA%\textgenhub\qualification`. Review logs before sharing.
+Daily inspection remains read-only. The scheduled apply and 15-minute low-space
+check require all three repository variables
+`TEXTGENHUB_STORAGE_AUTO_ENABLED=true`,
+`TEXTGENHUB_STORAGE_APPLY_ENABLED=true` and
+`TEXTGENHUB_STORAGE_QUALIFIED_SHA` equal to the exact deployed commit.
+Leave these unset until explicitly approved. Manual apply still requires the
+approval environment. The workflow verifies the configured production runner
+and roots before using them.
 
-For authenticated recovery and browser failover, explicitly authorize a
-dedicated test profile and a conversation suitable for an added test turn:
-`-Live -DedicatedProfileConfirmed -ConversationUrl https://chatgpt.com/c/<uuid> -Session 0`.
-This optional mode interrupts the dedicated browser. Keep the receipt private.
-The script does not invoke storage cleanup or enable scheduled deletion.
+On Windows, from a clean checkout with Poetry, Node 24 and npm dependencies
+installed, run the following offline qualification commands.
+
+```powershell
+poetry install
+npm ci
+# Synthetic storage assessment and full offline suites on an isolated Windows host
+powershell -NoProfile -File .\tests\windows-production-qualification.ps1 -IsolatedStorage
+# Read-only assessment on the intended runner, after verifying roots
+powershell -NoProfile -File .\tests\windows-production-qualification.ps1 -StorageReadOnly
+```
+
+For a read-only assessment of the actual runner's access handles, ownership,
+reclaimable bytes, skipped targets and blockers, run
+`poetry run textgenhub storage qualify --json`. Keep its output private.
+The assessment requests Windows access handles without deleting or writing
+targets. It checks up to 10,000 entries per target and blocks on incomplete
+permission inventories. ACL changes and sharing violations can still occur
+after assessment. The `-StorageReadOnly` qualification saves the
+assessment locally and fails if it reports blockers.
+
+The isolated mode creates synthetic roots under the evidence directory and never qualifies actual production storage. The receipt records the commit and step outcomes under
+`%LOCALAPPDATA%\textgenhub\qualification`. Review the receipt and verify
+production roots, permissions, skipped targets and blockers before any opt-in.
+The optional `-Live -DedicatedProfileConfirmed -ConversationUrl
+https://chatgpt.com/c/<uuid> -Session 0` mode interrupts a dedicated browser
+and requires separate authorization. Qualification does not enable automation.
+
+Set the runner label `textgenhub-production` and repository variables
+`TEXTGENHUB_PRODUCTION_RUNNER_NAME`,
+`TEXTGENHUB_PRODUCTION_SESSIONS_FILE` and
+`TEXTGENHUB_PRODUCTION_PROFILE_ROOT` to the exact runner name and absolute
+Windows default paths. Configure reviewers for
+`storage-maintenance-approval` before enabling manual apply.
 
 ## Coordination and limitations
 
-Generation publishes an operation lock before rechecking the maintenance marker.
-Maintenance publishes its marker before checking all operation locks, and
-rechecks ownership and eligibility for each target immediately before removal.
-A crashed generator can leave a lock behind. Treat it as unresolved evidence
-and investigate the owning process before an operator removes anything.
-
-These checks coordinate cooperating TextGenHub processes using the same state
-directory. External Chrome instances, older versions, and other programs may
-ignore the protocol. Process and listener inventories are snapshots, and
-filesystem paths can change between checks and removal. Stop unrelated browser
-processes and writers before maintenance. The checks do not provide an atomic
-filesystem transaction against hostile or non-cooperating writers.
-
-The scheduled workflow requires the `textgenhub-production` runner label and
-repository variables `TEXTGENHUB_PRODUCTION_RUNNER_NAME`,
-`TEXTGENHUB_PRODUCTION_SESSIONS_FILE` and
-`TEXTGENHUB_PRODUCTION_PROFILE_ROOT`. The latter two must match the Windows
-production defaults for the runner account. Missing configuration, mismatched
-roots, or reparse points block the workflow. Scheduled runs remain read-only.
+Generation and session locks coordinate cooperating processes. Maintenance
+publishes its marker before checking locks, and generation checks the marker
+after publishing its lock. Every deletion rechecks inventory and ownership.
+External programs can still race filesystem checks. Stop non-cooperating
+clients before apply. Never publish full inventories containing local paths.
 
 ## Legacy Windows qualification
 

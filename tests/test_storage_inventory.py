@@ -76,7 +76,7 @@ def test_retired_reference_status_and_no_profile_deletion(inventory):
     manifest = storage.inspect_storage(cleanup_plan=True)
     reports = {e["session_id"]: e for e in manifest["entries"] if "reference_status" in e}
     assert {name: row["reference_status"] for name, row in reports.items()} == {
-        "referenced": "referenced", "unreferenced": "unreferenced", "ambiguous": "ambiguous",
+        "referenced": "referenced", "unreferenced": "ambiguous", "ambiguous": "ambiguous",
     }
     assert not any(row["eligible"] for row in reports.values())
     assert manifest["summary"]["eligible_cache_targets"] == 0

@@ -181,7 +181,7 @@ function parseArgs() {
       };
       return {
         session,
-        launch: () => launchControlledChromium({ userDataDir, debugPort, headless: false }),
+        launch: () => launchControlledChromium({ userDataDir, debugPort, headless: false, sessionsPath }),
       };
     },
     authenticate: async (page) => {

@@ -416,7 +416,7 @@ function parseArgs() {
       } else if (!raw) {
         console.log(`Chrome session ${targetSession} not running, launching...`);
       }
-      ({ browser, page, owned: closeOwned } = await launchControlledChromium({ userDataDir, debugPort, headless: false }));
+      ({ browser, page, owned: closeOwned } = await launchControlledChromium({ userDataDir, debugPort, headless: false, sessionsPath: getSessionsFilePath() }));
       browserLaunched = true;
     }
 

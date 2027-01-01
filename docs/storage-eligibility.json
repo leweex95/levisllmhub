@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "automatic_profile_deletion": false,
+  "automatic_profile_deletion": "opt_in_verified_retired_only",
   "automatic_model_deletion": false,
   "eligible_targets": [
     {
@@ -52,22 +52,24 @@
     }
   ],
   "always_protected": [
-    "registered or unregistered profile directories as a whole",
     "cookies, local storage, IndexedDB, service workers, and conversation state",
     "extensions and extension storage",
-    "on-device model assets and model download data",
     "session and conversation registries",
     "caller-owned conversation scope files",
     "recovery journals, archives, and lock evidence",
     "shared Puppeteer/Chrome binaries",
     "temporary data with uncertain ownership",
-    "paths outside the exact allowlisted cache targets"
+    "active and unregistered profiles",
+    "unverified retired profiles",
+    "model assets outside exact managed profile model directories",
+    "paths outside verified lifecycle targets"
   ],
   "operator_controls": {
     "dry_run_is_default": true,
-    "scheduled_workflow_operation": "inspect_only",
+    "scheduled_workflow_operation": "inspect_or_qualified_opt_in",
     "apply_requires_manual_dispatch": true,
     "apply_requires_repository_variable": "TEXTGENHUB_STORAGE_APPLY_ENABLED=true",
-    "apply_environment": "storage-maintenance-approval"
+    "apply_environment": "storage-maintenance-approval",
+    "automatic_apply_requires_exact_qualified_sha": true
   }
 }

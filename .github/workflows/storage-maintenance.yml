@@ -4,10 +4,11 @@ on:
   schedule:
     - cron: "23 9 * * *"
     - cron: "43 9 * * 0"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       operation:
-        description: "Storage operation (scheduled runs are always audit-only)"
+        description: "Storage operation (automatic runs require separate opt-in and qualification)"
         required: true
         default: inspect
         type: choice
@@ -25,7 +26,7 @@ concurrency:
 
 jobs:
   inspect:
-    if: github.event_name == 'schedule' || inputs.operation == 'inspect'
+    if: (github.event_name == 'schedule' && github.event.schedule != '*/15 * * * *') || inputs.operation == 'inspect'
     runs-on: [self-hosted, windows, textgenhub-production]
     steps:
       - uses: actions/checkout@v4
@@ -139,7 +140,7 @@ jobs:
           if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
 
   automatic:
-    if: github.event_name == 'schedule' && github.event.schedule == '23 9 * * *' && vars.TEXTGENHUB_STORAGE_AUTO_ENABLED == 'true' && vars.TEXTGENHUB_STORAGE_APPLY_ENABLED == 'true'
+    if: github.event_name == 'schedule' && (github.event.schedule == '23 9 * * *' || github.event.schedule == '*/15 * * * *') && vars.TEXTGENHUB_STORAGE_AUTO_ENABLED == 'true' && vars.TEXTGENHUB_STORAGE_APPLY_ENABLED == 'true' && vars.TEXTGENHUB_STORAGE_QUALIFIED_SHA == github.sha
     runs-on: [self-hosted, windows, textgenhub-production]
     steps:
       - uses: actions/checkout@v4
@@ -153,8 +154,10 @@ jobs:
       - uses: actions/setup-python@v4
         with:
           python-version: "3.13"
-      - name: Run guarded cache maintenance
+      - name: Run guarded lifecycle maintenance
         shell: pwsh
+        env:
+          LOW_SPACE_CHECK: ${{ github.event.schedule == '*/15 * * * *' && 'true' || 'false' }}
         run: |
           $venv = Join-Path $env:RUNNER_TEMP "textgenhub-auto-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           try {
@@ -163,7 +166,9 @@ jobs:
             $python = Join-Path $venv 'Scripts\python.exe'
             & $python -m pip install --disable-pip-version-check -e $env:GITHUB_WORKSPACE
             if ($LASTEXITCODE -ne 0) { throw 'install failed' }
-            & $python -m textgenhub.cli storage cleanup --apply
+            $arguments = @('-m', 'textgenhub.cli', 'storage', 'cleanup', '--apply')
+            if ($env:LOW_SPACE_CHECK -eq 'true') { $arguments += '--if-low-space' }
+            & $python @arguments
             if ($LASTEXITCODE -ne 0) { throw 'maintenance failed' }
           } finally {
             if (Test-Path -LiteralPath $venv) { Remove-Item -LiteralPath $venv -Recurse -Force }
